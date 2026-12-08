@@ -1,0 +1,2051 @@
+-- =====================================================================
+-- 02_create_tables.sql   (выполнять в базе hospital_db)
+-- 18 таблиц: 16 предметных + audit_log + procedure_price_history
+--
+-- Связи:
+--   1:1  patients ── medical_cards           (UNIQUE FK patient_id)
+--   1:M  departments ── doctors, departments ── rooms,
+--        departments ── departments (иерархия), doctors ── doctors (руководитель),
+--        patients ── appointments, doctors ── appointments,
+--        patients ── admissions, procedure_categories ── procedures,
+--        patients ── invoices, invoices ── payments
+--   M:N  admissions ⟷ procedures   через performed_procedures
+--        admissions ⟷ rooms        через bed_assignments
+--        appointments ⟷ medications через prescriptions      (составной PK)
+--        patients ⟷ medications    через patient_allergies    (составной PK)
+-- =====================================================================
+
+-- Чтобы скрипт можно было запускать повторно:
+DROP TABLE IF EXISTS
+    payments, invoices, patient_allergies, prescriptions, medications,
+    performed_procedures, procedures, procedure_categories, bed_assignments,
+    admissions, rooms, appointments, medical_cards, patients, doctors,
+    departments, audit_log, procedure_price_history
+CASCADE;
+
+-- ---------------------------------------------------------------------
+-- 1. Отделения (иерархия: parent_department_id ссылается на ту же таблицу)
+-- ---------------------------------------------------------------------
+CREATE TABLE departments (
+    department_id        integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    department_name      varchar(100) NOT NULL UNIQUE,
+    parent_department_id integer REFERENCES departments (department_id)
+                                 ON DELETE SET NULL,   -- удалили родителя → отделение становится корневым
+    floor_no             smallint CHECK (floor_no BETWEEN 0 AND 20),
+    created_at           timestamp NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------
+-- 2. Врачи (supervisor_id — непосредственный руководитель, тоже врач)
+-- ---------------------------------------------------------------------
+CREATE TABLE doctors (
+    doctor_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    department_id integer NOT NULL REFERENCES departments (department_id)
+                          ON DELETE RESTRICT,          -- нельзя удалить отделение, где работают врачи
+    full_name     varchar(120) NOT NULL,
+    specialty     varchar(80)  NOT NULL,
+    supervisor_id integer REFERENCES doctors (doctor_id) ON DELETE SET NULL,
+    email         varchar(120) NOT NULL UNIQUE,
+    hire_date     date NOT NULL DEFAULT current_date,
+    salary        numeric(10,2) NOT NULL CHECK (salary > 0),
+    active        boolean NOT NULL DEFAULT true,
+    CHECK (supervisor_id IS NULL OR supervisor_id <> doctor_id)
+);
+
+-- ---------------------------------------------------------------------
+-- 3. Пациенты
+-- ---------------------------------------------------------------------
+CREATE TABLE patients (
+    patient_id    integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    full_name     varchar(120) NOT NULL,
+    date_of_birth date NOT NULL CHECK (date_of_birth > DATE '1900-01-01'),
+    gender        char(1) NOT NULL CHECK (gender IN ('M', 'F')),
+    city          varchar(60) NOT NULL DEFAULT 'Бишкек',
+    phone         varchar(20),
+    national_id   varchar(14) NOT NULL UNIQUE,         -- синтетический ПИН
+    registered_at timestamp NOT NULL DEFAULT now(),
+    bonus_points  integer NOT NULL DEFAULT 0 CHECK (bonus_points >= 0)
+);
+
+-- ---------------------------------------------------------------------
+-- 4. Медицинская карта — связь 1:1 с пациентом (UNIQUE на FK)
+-- ---------------------------------------------------------------------
+CREATE TABLE medical_cards (
+    card_id            integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    patient_id         integer NOT NULL UNIQUE
+                               REFERENCES patients (patient_id) ON DELETE CASCADE,
+    blood_type         varchar(3) CHECK (blood_type IN ('O+','O-','A+','A-','B+','B-','AB+','AB-')),
+    height_cm          smallint CHECK (height_cm BETWEEN 40 AND 250),
+    weight_kg          numeric(5,1) CHECK (weight_kg BETWEEN 2 AND 300),
+    chronic_conditions text,
+    created_at         timestamp NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------
+-- 5. Приёмы у врача (основная операционная таблица, 600 записей)
+-- ---------------------------------------------------------------------
+CREATE TABLE appointments (
+    appointment_id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    patient_id       integer NOT NULL REFERENCES patients (patient_id) ON DELETE RESTRICT,
+    doctor_id        integer NOT NULL REFERENCES doctors  (doctor_id)  ON DELETE RESTRICT,
+    scheduled_at     timestamp NOT NULL,
+    status           varchar(12) NOT NULL DEFAULT 'scheduled'
+                     CHECK (status IN ('scheduled', 'completed', 'cancelled', 'no_show')),
+    consultation_fee numeric(10,2) NOT NULL CHECK (consultation_fee >= 0),
+    created_at       timestamp NOT NULL DEFAULT now()
+);
+
+-- ---------------------------------------------------------------------
+-- 6. Палаты
+-- ---------------------------------------------------------------------
+CREATE TABLE rooms (
+    room_id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    department_id integer NOT NULL REFERENCES departments (department_id) ON DELETE RESTRICT,
+    room_number   varchar(10) NOT NULL UNIQUE,
+    room_type     varchar(12) NOT NULL DEFAULT 'standard'
+                  CHECK (room_type IN ('standard', 'vip', 'icu')),
+    bed_capacity  smallint NOT NULL CHECK (bed_capacity > 0),
+    daily_rate    numeric(10,2) NOT NULL CHECK (daily_rate >= 0)
+);
+
+-- ---------------------------------------------------------------------
+-- 7. Госпитализации
+-- ---------------------------------------------------------------------
+CREATE TABLE admissions (
+    admission_id        integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    patient_id          integer NOT NULL REFERENCES patients (patient_id) ON DELETE RESTRICT,
+    attending_doctor_id integer NOT NULL REFERENCES doctors  (doctor_id)  ON DELETE RESTRICT,
+    admitted_at         timestamp NOT NULL,
+    discharged_at       timestamp,                        -- NULL = пациент ещё в стационаре
+    status              varchar(12) NOT NULL DEFAULT 'admitted'
+                        CHECK (status IN ('admitted', 'discharged')),
+    diagnosis           varchar(200) NOT NULL,
+    CHECK (discharged_at IS NULL OR discharged_at >= admitted_at),
+    CHECK ((status = 'admitted') = (discharged_at IS NULL))
+);
+
+-- ---------------------------------------------------------------------
+-- 8. Размещение по койкам (M:N admissions ⟷ rooms)
+-- ---------------------------------------------------------------------
+CREATE TABLE bed_assignments (
+    assignment_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    admission_id  integer NOT NULL REFERENCES admissions (admission_id) ON DELETE CASCADE,
+    room_id       integer NOT NULL REFERENCES rooms (room_id) ON DELETE RESTRICT,
+    start_at      timestamp NOT NULL,
+    end_at        timestamp,
+    CHECK (end_at IS NULL OR end_at >= start_at)
+);
+
+-- ---------------------------------------------------------------------
+-- 9. Категории процедур  (аналог «Kategoriya» из лаб. по кофейне)
+-- ---------------------------------------------------------------------
+CREATE TABLE procedure_categories (
+    category_id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    category_name varchar(60) NOT NULL UNIQUE
+);
+
+-- ---------------------------------------------------------------------
+-- 10. Процедуры / прайс-лист  (аналог «Tovar»)
+-- ---------------------------------------------------------------------
+CREATE TABLE procedures (
+    procedure_id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    category_id    integer NOT NULL REFERENCES procedure_categories (category_id) ON DELETE RESTRICT,
+    procedure_code varchar(10) NOT NULL UNIQUE,
+    procedure_name varchar(120) NOT NULL,
+    standard_fee   numeric(10,2) NOT NULL CHECK (standard_fee > 0),
+    active         boolean NOT NULL DEFAULT true
+);
+
+-- ---------------------------------------------------------------------
+-- 11. Выполненные процедуры (M:N admissions ⟷ procedures)
+-- ---------------------------------------------------------------------
+CREATE TABLE performed_procedures (
+    performed_id  integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    admission_id  integer NOT NULL REFERENCES admissions (admission_id) ON DELETE CASCADE,
+    procedure_id  integer NOT NULL REFERENCES procedures (procedure_id) ON DELETE RESTRICT,
+    doctor_id     integer NOT NULL REFERENCES doctors (doctor_id)       ON DELETE RESTRICT,
+    performed_at  timestamp NOT NULL,
+    charged_fee   numeric(10,2) NOT NULL CHECK (charged_fee >= 0)
+);
+
+-- ---------------------------------------------------------------------
+-- 12. Лекарства
+-- ---------------------------------------------------------------------
+CREATE TABLE medications (
+    medication_id integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    med_name      varchar(80) NOT NULL UNIQUE,
+    dosage_form   varchar(20) NOT NULL CHECK (dosage_form IN ('tablet','capsule','injection','syrup','ointment')),
+    unit_price    numeric(8,2) NOT NULL CHECK (unit_price > 0),
+    stock_qty     integer NOT NULL DEFAULT 0 CHECK (stock_qty >= 0)
+);
+
+-- ---------------------------------------------------------------------
+-- 13. Назначения лекарств на приёме (M:N, составной первичный ключ)
+-- ---------------------------------------------------------------------
+CREATE TABLE prescriptions (
+    appointment_id integer NOT NULL REFERENCES appointments (appointment_id) ON DELETE CASCADE,
+    medication_id  integer NOT NULL REFERENCES medications (medication_id)   ON DELETE RESTRICT,
+    dosage         varchar(60) NOT NULL,
+    days           smallint NOT NULL DEFAULT 7 CHECK (days BETWEEN 1 AND 90),
+    quantity       smallint NOT NULL CHECK (quantity > 0),
+    PRIMARY KEY (appointment_id, medication_id)
+);
+
+-- ---------------------------------------------------------------------
+-- 14. Аллергии пациентов (M:N, составной первичный ключ)
+-- ---------------------------------------------------------------------
+CREATE TABLE patient_allergies (
+    patient_id    integer NOT NULL REFERENCES patients (patient_id)       ON DELETE CASCADE,
+    medication_id integer NOT NULL REFERENCES medications (medication_id) ON DELETE CASCADE,
+    severity      varchar(10) NOT NULL DEFAULT 'mild' CHECK (severity IN ('mild','moderate','severe')),
+    noted_at      date NOT NULL DEFAULT current_date,
+    PRIMARY KEY (patient_id, medication_id)
+);
+
+-- ---------------------------------------------------------------------
+-- 15. Счета
+-- ---------------------------------------------------------------------
+CREATE TABLE invoices (
+    invoice_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    patient_id     integer NOT NULL REFERENCES patients (patient_id) ON DELETE RESTRICT,
+    admission_id   integer,      -- FK добавляется ниже через ALTER TABLE
+    appointment_id integer REFERENCES appointments (appointment_id) ON DELETE SET NULL,
+    issued_at      timestamp NOT NULL DEFAULT now(),
+    total_amount   numeric(12,2) NOT NULL CHECK (total_amount >= 0),
+    status         varchar(10) NOT NULL DEFAULT 'unpaid'
+                   CHECK (status IN ('unpaid', 'partial', 'paid', 'cancelled'))
+);
+
+-- ---------------------------------------------------------------------
+-- 16. Платежи
+-- ---------------------------------------------------------------------
+CREATE TABLE payments (
+    payment_id     integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    invoice_id     integer NOT NULL REFERENCES invoices (invoice_id) ON DELETE CASCADE,
+    paid_at        timestamp NOT NULL DEFAULT now(),
+    amount         numeric(12,2) NOT NULL CHECK (amount > 0),
+    method         varchar(10) NOT NULL DEFAULT 'cash' CHECK (method IN ('cash', 'card', 'transfer')),
+    payment_status varchar(10) NOT NULL DEFAULT 'success'
+                   CHECK (payment_status IN ('success', 'failed', 'refunded'))
+);
+
+-- ---------------------------------------------------------------------
+-- 17. Журнал аудита (заполняется триггером, см. 09_triggers.sql)
+-- ---------------------------------------------------------------------
+CREATE TABLE audit_log (
+    audit_id   bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    table_name text NOT NULL,
+    operation  text NOT NULL CHECK (operation IN ('INSERT', 'UPDATE', 'DELETE')),
+    old_values jsonb,
+    new_values jsonb,
+    changed_by text NOT NULL DEFAULT current_user,
+    changed_at timestamp NOT NULL DEFAULT now()
+);
+
+-- 18. История изменения цен процедур (триггер из лаб. №7 «кофейни»)
+CREATE TABLE procedure_price_history (
+    history_id   integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    procedure_id integer NOT NULL REFERENCES procedures (procedure_id) ON DELETE CASCADE,
+    old_fee      numeric(10,2) NOT NULL,
+    new_fee      numeric(10,2) NOT NULL,
+    changed_by   text NOT NULL DEFAULT current_user,
+    changed_at   timestamp NOT NULL DEFAULT now()
+);
+
+-- =====================================================================
+-- ALTER TABLE — 5 операций (требование проекта)
+-- =====================================================================
+-- 1) Внешний ключ счёта на госпитализацию
+ALTER TABLE invoices
+    ADD CONSTRAINT fk_invoices_admission
+    FOREIGN KEY (admission_id) REFERENCES admissions (admission_id) ON DELETE SET NULL;
+
+-- 2) Счёт выставляется либо за приём, либо за госпитализацию (не за оба сразу)
+ALTER TABLE invoices
+    ADD CONSTRAINT chk_invoice_source
+    CHECK (NOT (admission_id IS NOT NULL AND appointment_id IS NOT NULL));
+
+-- 3) Новый столбец: e-mail пациента
+ALTER TABLE patients ADD COLUMN email varchar(120);
+
+-- 4) Ограничение формата телефона
+ALTER TABLE patients
+    ADD CONSTRAINT chk_patient_phone CHECK (phone IS NULL OR phone ~ '^\+996[0-9]{9}$');
+
+-- 5) Изменение типа столбца и значения по умолчанию
+ALTER TABLE medical_cards ALTER COLUMN chronic_conditions TYPE varchar(500);
+ALTER TABLE appointments ALTER COLUMN consultation_fee SET DEFAULT 1500;
+
+-- Комментарии (попадут в словарь данных)
+COMMENT ON TABLE appointments IS 'Приёмы пациентов у врачей — основная операционная таблица';
+COMMENT ON TABLE medical_cards IS 'Медицинская карта: связь 1:1 с patients';
+COMMENT ON TABLE prescriptions IS 'Назначения лекарств: M:N appointments–medications';
+COMMENT ON COLUMN admissions.discharged_at IS 'NULL — пациент ещё находится в стационаре';
+
+-- Проверка: должно быть 18 таблиц
+SELECT table_name
+FROM information_schema.tables
+WHERE table_schema = 'public' AND table_type = 'BASE TABLE'
+-- =====================================================================
+-- 03_insert_data.sql   (выполнять в базе hospital_db СРАЗУ после 02)
+-- Синтетические данные (вымышленные пациенты!). ≈3 600 записей.
+--
+-- ВАЖНО: запускайте на ПУСТЫХ таблицах (сразу после 02_create_tables.sql),
+-- т.к. генератор рассчитывает, что id идут с 1.
+-- setseed() делает «случайные» данные воспроизводимыми: у всех, кто запустит
+-- скрипт, получатся одни и те же данные.
+--
+-- Специально заложенные «особые случаи» (нужны для заданий):
+--   * пациенты 271–303 без визитов; 301–303 — дубликаты (ФИО + дата рождения)
+--   * врачи 24 и 25 без приёмов; врачи 17 и 22 неактивны, но приёмы у них есть
+--   * отделение «Реабилитация» (id 9) без врачей и без активности
+--   * отменённые приёмы и неявки (cancelled / no_show)
+--   * госпитализации без выписки (discharged_at IS NULL)
+--   * госпитализации без палаты (каждая 10-я) и палаты 27–30 без пациентов
+--   * неоплаченные, частично оплаченные счета и неуспешные платежи
+-- =====================================================================
+
+SELECT setseed(0.42);
+
+-- ---------------------------------------------------------------------
+-- 1. Отделения (иерархия из 3 уровней)
+-- ---------------------------------------------------------------------
+INSERT INTO departments (department_name, parent_department_id, floor_no) VALUES
+('Главный корпус',          NULL, 0),   -- 1 (корень)
+('Терапевтический блок',    1,    1),   -- 2
+('Хирургический блок',      1,    2),   -- 3
+('Кардиология',             2,    3),   -- 4
+('Неврология',              2,    3),   -- 5
+('Травматология',           3,    4),   -- 6
+('Общая хирургия',          3,    4),   -- 7
+('Педиатрия',               1,    1),   -- 8
+('Реабилитация',            2,    5);   -- 9 (нет врачей и активности)
+
+-- ---------------------------------------------------------------------
+-- 2. Врачи (25). supervisor_id — руководитель
+-- ---------------------------------------------------------------------
+INSERT INTO doctors (department_id, full_name, specialty, supervisor_id, email, hire_date, salary, active) VALUES
+(1, 'Асанов Бакыт Тологонович',     'Главный врач',   NULL, 'asanov.b@hospital.kg',     '2010-03-01', 150000, true),  -- 1
+(2, 'Жумабаева Айгуль Маратовна',   'Терапевт',       1,    'zhumabaeva.a@hospital.kg', '2012-09-15', 110000, true),  -- 2
+(3, 'Осмонов Нурлан Кубанычбекович','Хирург',         1,    'osmonov.n@hospital.kg',    '2011-02-10', 125000, true),  -- 3
+(4, 'Петрова Ирина Сергеевна',      'Кардиолог',      2,    'petrova.i@hospital.kg',    '2014-05-20', 115000, true),  -- 4
+(5, 'Сыдыков Эрлан Асанович',       'Невролог',       2,    'sydykov.e@hospital.kg',    '2015-01-12', 112000, true),  -- 5
+(6, 'Иманалиев Тимур Бекович',      'Травматолог',    3,    'imanaliev.t@hospital.kg',  '2013-07-01', 118000, true),  -- 6
+(7, 'Смирнов Алексей Викторович',   'Хирург',         3,    'smirnov.a@hospital.kg',    '2016-04-04', 120000, true),  -- 7
+(8, 'Кадырова Жылдыз Таировна',     'Педиатр',        1,    'kadyrova.zh@hospital.kg',  '2012-11-11', 105000, true),  -- 8
+(2, 'Мамытов Азамат Русланович',    'Терапевт',       2,    'mamytov.a@hospital.kg',    '2019-08-19',  85000, true),  -- 9
+(4, 'Ли Виктория Олеговна',         'Кардиолог',      4,    'li.v@hospital.kg',         '2020-02-03',  90000, true),  -- 10
+(5, 'Токтогулов Бекжан Нурланович', 'Невролог',       5,    'toktogulov.b@hospital.kg', '2018-10-22',  88000, true),  -- 11
+(6, 'Усенова Динара Каныбековна',   'Травматолог',    6,    'usenova.d@hospital.kg',    '2021-06-14',  82000, true),  -- 12
+(7, 'Абдыкадыров Мирлан Эркинович', 'Хирург',         7,    'abdykadyrov.m@hospital.kg','2017-03-30',  98000, true),  -- 13
+(8, 'Эшимова Асель Бакытовна',      'Педиатр',        8,    'eshimova.a@hospital.kg',   '2022-01-10',  78000, true),  -- 14
+(2, 'Козлов Дмитрий Андреевич',     'Терапевт',       2,    'kozlov.d@hospital.kg',     '2021-09-01',  80000, true),  -- 15
+(4, 'Бекмуратова Гульнара Алмазовна','Кардиолог',     4,    'bekmuratova.g@hospital.kg','2019-12-16',  92000, true),  -- 16
+(5, 'Орозбаев Улан Таалайбекович',  'Невролог',       5,    'orozbaev.u@hospital.kg',   '2016-05-05',  95000, false), -- 17 неактивен
+(6, 'Никитина Ольга Павловна',      'Травматолог',    6,    'nikitina.o@hospital.kg',   '2023-02-20',  76000, true),  -- 18
+(7, 'Алиев Руслан Маратович',       'Хирург',         7,    'aliev.r@hospital.kg',      '2020-08-08',  96000, true),  -- 19
+(8, 'Турдубаева Нургуль Эсенбековна','Педиатр',       8,    'turdubaeva.n@hospital.kg', '2018-04-17',  84000, true),  -- 20
+(4, 'Шарипов Данияр Ильясович',     'Кардиолог',      4,    'sharipov.d@hospital.kg',   '2022-10-03',  79000, true),  -- 21
+(2, 'Волкова Елена Игоревна',       'Терапевт',       2,    'volkova.e@hospital.kg',    '2014-06-23',  87000, false), -- 22 неактивна
+(3, 'Карабаев Талант Жолдошевич',   'Хирург',         3,    'karabaev.t@hospital.kg',   '2023-09-11',  83000, true),  -- 23
+(6, 'Медербеков Арсен Жанышевич',   'Травматолог',    6,    'mederbekov.a@hospital.kg', '2026-09-01',  70000, true),  -- 24 нет приёмов
+(8, 'Садыкова Мээрим Азаматовна',   'Педиатр',        8,    'sadykova.m@hospital.kg',   '2026-10-15',  70000, true);  -- 25 нет приёмов
+
+-- ---------------------------------------------------------------------
+-- 3. Пациенты (300 сгенерированных + 3 дубликата)
+-- ---------------------------------------------------------------------
+INSERT INTO patients (full_name, date_of_birth, gender, city, phone, national_id, registered_at, email)
+SELECT
+    CASE WHEN x.g_m THEN x.last_name || ' ' || x.first_m
+         ELSE x.last_name || 'а '  || x.first_f END,
+    x.dob,
+    CASE WHEN x.g_m THEN 'M' ELSE 'F' END,
+    x.city,
+    CASE WHEN x.n % 9 = 0 THEN NULL
+         ELSE '+996' || (700000000 + floor(random() * 99999999))::bigint::text END,
+    CASE WHEN x.g_m THEN '2' ELSE '1' END || to_char(x.dob, 'DDMMYYYY') || lpad(x.n::text, 5, '0'),
+    timestamp '2023-01-01' + (floor(random() * 700) || ' days')::interval,
+    CASE WHEN x.n % 3 = 0 THEN 'patient' || x.n || '@mail.kg' END
+FROM (
+    SELECT n,
+           random() < 0.48 AS g_m,
+           (ARRAY['Асанов','Бекмуратов','Жумабаев','Иманалиев','Кадыров','Мамытов','Осмонов',
+                  'Сыдыков','Токтогулов','Усенов','Абдыкадыров','Эшимов','Иванов','Петров',
+                  'Смирнов','Орозбаев','Турдубаев','Шарипов','Алиев','Карабаев','Кузнецов',
+                  'Медербеков','Сатыбалдиев','Нуралиев','Попов'])[1 + floor(random() * 25)::int] AS last_name,
+           (ARRAY['Айбек','Бакыт','Нурлан','Азамат','Эрлан','Тимур','Улан','Мирлан','Данияр',
+                  'Руслан','Алексей','Дмитрий','Иван','Талант','Бекжан','Арсен','Эмир','Нурбек'])[1 + floor(random() * 18)::int] AS first_m,
+           (ARRAY['Айгуль','Асель','Жылдыз','Динара','Гульнара','Нургуль','Мээрим','Айжан',
+                  'Ирина','Ольга','Елена','Виктория','Бегимай','Каныкей','Чолпон','Алина',
+                  'Айпери','Сезим'])[1 + floor(random() * 18)::int] AS first_f,
+           DATE '1940-01-01' + floor(random() * 30000)::int AS dob,
+           (ARRAY['Бишкек','Бишкек','Бишкек','Бишкек','Ош','Каракол','Токмок','Кант',
+                  'Нарын','Талас','Жалал-Абад','Балыкчы'])[1 + floor(random() * 12)::int] AS city
+    FROM generate_series(1, 300) AS n
+) AS x
+ORDER BY x.n;
+
+-- 3 «дубликата»: те же ФИО и дата рождения, другой ПИН (для задачи поиска дублей)
+INSERT INTO patients (full_name, date_of_birth, gender, city, phone, national_id, registered_at)
+SELECT full_name, date_of_birth, gender, city, phone,
+       '9' || substr(national_id, 2), registered_at + interval '400 days'
+FROM patients
+WHERE patient_id IN (10, 20, 30)
+ORDER BY patient_id;
+
+-- ---------------------------------------------------------------------
+-- 4. Медицинские карты (1:1) — есть не у всех пациентов
+-- ---------------------------------------------------------------------
+INSERT INTO medical_cards (patient_id, blood_type, height_cm, weight_kg, chronic_conditions, created_at)
+SELECT p.patient_id,
+       (ARRAY['O+','O+','A+','A+','B+','AB+','O-','A-','B-','AB-'])[1 + floor(random() * 10)::int],
+       150 + floor(random() * 45)::int,
+       round((45 + random() * 60)::numeric, 1),
+       CASE WHEN random() < 0.3 THEN
+           (ARRAY['Гипертония','Сахарный диабет 2 типа','Бронхиальная астма',
+                  'Хронический гастрит','ИБС'])[1 + floor(random() * 5)::int] END,
+       p.registered_at
+FROM patients p
+WHERE p.patient_id % 15 <> 0
+ORDER BY p.patient_id;
+
+-- ---------------------------------------------------------------------
+-- 5. Приёмы (600): 520 равномерно за 2025–2026 + 80 в «сезон гриппа» (янв–фев 2026)
+-- ---------------------------------------------------------------------
+INSERT INTO appointments (patient_id, doctor_id, scheduled_at, status, consultation_fee, created_at)
+SELECT x.p, x.d, x.ts,
+       CASE WHEN x.ts >= TIMESTAMP '2026-11-20' THEN 'scheduled'
+            WHEN x.r < 0.72 THEN 'completed'
+            WHEN x.r < 0.87 THEN 'cancelled'
+            WHEN x.r < 0.94 THEN 'no_show'
+            ELSE 'completed' END,
+       1200 + (x.d % 5) * 300,
+       x.ts - ((1 + floor(random() * 14)) || ' days')::interval
+FROM (
+    SELECT 1 + floor(random() * 270)::int AS p,
+           1 + floor(random() * 23)::int  AS d,
+           TIMESTAMP '2025-01-06 08:00'
+             + (floor(random() * 695) || ' days')::interval
+             + (floor(random() * 18) * 30 || ' minutes')::interval AS ts,
+           random() AS r
+    FROM generate_series(1, 520)
+    UNION ALL
+    SELECT 1 + floor(random() * 270)::int,
+           1 + floor(random() * 23)::int,
+           TIMESTAMP '2026-01-05 08:00'
+             + (floor(random() * 50) || ' days')::interval
+             + (floor(random() * 18) * 30 || ' minutes')::interval,
+           random()
+    FROM generate_series(1, 80)
+) AS x
+ORDER BY x.ts;
+
+-- ---------------------------------------------------------------------
+-- 6. Палаты (30). Палаты 27–30 никогда не будут заняты
+-- ---------------------------------------------------------------------
+INSERT INTO rooms (department_id, room_number, room_type, bed_capacity, daily_rate)
+SELECT 2 + (g - 1) % 8,
+       (2 + (g - 1) % 8)::text || lpad(g::text, 2, '0'),
+       t.room_type,
+       CASE t.room_type WHEN 'vip' THEN 1 WHEN 'icu' THEN 2 ELSE 2 + g % 3 END,
+       CASE t.room_type WHEN 'vip' THEN 6000 WHEN 'icu' THEN 8000 ELSE 2500 END
+FROM generate_series(1, 30) AS g
+CROSS JOIN LATERAL (
+    SELECT CASE WHEN g % 10 = 0 THEN 'vip' WHEN g % 7 = 0 THEN 'icu' ELSE 'standard' END AS room_type
+) AS t
+ORDER BY g;
+
+-- ---------------------------------------------------------------------
+-- 7. Госпитализации (120)
+-- ---------------------------------------------------------------------
+INSERT INTO admissions (patient_id, attending_doctor_id, admitted_at, discharged_at, status, diagnosis)
+SELECT x.p, x.d, x.adm,
+       CASE WHEN x.adm > TIMESTAMP '2026-11-15' OR x.n % 17 = 0 THEN NULL
+            ELSE x.adm + (x.len || ' days')::interval END,
+       CASE WHEN x.adm > TIMESTAMP '2026-11-15' OR x.n % 17 = 0 THEN 'admitted'
+            ELSE 'discharged' END,
+       x.diag
+FROM (
+    SELECT n,
+           1 + floor(random() * 270)::int AS p,
+           2 + floor(random() * 22)::int  AS d,
+           CASE WHEN n % 17 = 0      -- «открытые» госпитализации — ноябрь 2026
+                THEN TIMESTAMP '2026-11-05 09:00' + (n % 20 || ' days')::interval
+                ELSE TIMESTAMP '2025-01-10 09:00'
+                     + (floor(random() * 690) || ' days')::interval
+                     + (floor(random() * 12) || ' hours')::interval END AS adm,
+           1 + floor(random() * 14)::int AS len,
+           (ARRAY['Пневмония','Острый аппендицит','Гипертонический криз','Ишемический инсульт',
+                  'Перелом голени','Желчнокаменная болезнь','Инфаркт миокарда',
+                  'Сахарный диабет 2 типа, декомпенсация','Бронхиальная астма, обострение',
+                  'Сотрясение головного мозга','Острый панкреатит','ОРВИ, тяжёлое течение'])
+             [1 + floor(random() * 12)::int] AS diag
+    FROM generate_series(1, 120) AS n
+) AS x
+ORDER BY x.adm;
+
+-- ---------------------------------------------------------------------
+-- 8. Размещение по палатам: каждая 10-я госпитализация без палаты,
+--    каждая 7-я — с переводом в другую палату (2 записи)
+-- ---------------------------------------------------------------------
+INSERT INTO bed_assignments (admission_id, room_id, start_at, end_at)
+SELECT a.admission_id,
+       1 + floor(random() * 26)::int,
+       a.admitted_at,
+       CASE WHEN a.admission_id % 7 = 0
+                 THEN a.admitted_at + COALESCE((a.discharged_at - a.admitted_at) / 2, interval '1 day')
+            ELSE a.discharged_at END
+FROM admissions a
+WHERE a.admission_id % 10 <> 0
+ORDER BY a.admission_id;
+
+INSERT INTO bed_assignments (admission_id, room_id, start_at, end_at)
+SELECT a.admission_id,
+       1 + floor(random() * 26)::int,
+       a.admitted_at + COALESCE((a.discharged_at - a.admitted_at) / 2, interval '1 day'),
+       a.discharged_at
+FROM admissions a
+WHERE a.admission_id % 7 = 0 AND a.admission_id % 10 <> 0
+ORDER BY a.admission_id;
+
+-- ---------------------------------------------------------------------
+-- 9–10. Категории и процедуры (прайс-лист)
+-- ---------------------------------------------------------------------
+INSERT INTO procedure_categories (category_name) VALUES
+('Диагностика'), ('Лабораторные анализы'), ('Хирургия'),
+('Физиотерапия'), ('Кардиология'), ('Интенсивная терапия');
+
+INSERT INTO procedures (category_id, procedure_code, procedure_name, standard_fee, active) VALUES
+(5, 'P001', 'ЭКГ',                                   800, true),
+(2, 'P002', 'Общий анализ крови',                    450, true),
+(1, 'P003', 'УЗИ брюшной полости',                  1800, true),
+(1, 'P004', 'Рентген грудной клетки',               1200, true),
+(1, 'P005', 'МРТ головного мозга',                  9500, true),
+(1, 'P006', 'КТ органов грудной клетки',            7800, true),
+(2, 'P007', 'Биохимический анализ крови',           1600, true),
+(2, 'P008', 'Общий анализ мочи',                     350, true),
+(2, 'P009', 'Гормоны щитовидной железы',            2200, true),
+(3, 'P010', 'Аппендэктомия',                       45000, true),
+(3, 'P011', 'Лапароскопическая холецистэктомия',   65000, true),
+(3, 'P012', 'Наложение гипса',                      3500, true),
+(3, 'P013', 'Первичная хирургическая обработка раны',4200, true),
+(4, 'P014', 'Электрофорез',                          600, true),
+(4, 'P015', 'Лечебный массаж',                      1500, true),
+(4, 'P016', 'Магнитотерапия',                        700, true),
+(5, 'P017', 'Эхокардиография',                      3200, true),
+(5, 'P018', 'Холтеровское мониторирование',         3800, true),
+(5, 'P019', 'Коронарография',                      38000, true),
+(6, 'P020', 'ИВЛ (сутки)',                         25000, true),
+(6, 'P021', 'Центральный венозный катетер',         9000, true),
+(6, 'P022', 'Переливание крови',                   12000, true),
+(4, 'P023', 'Групповая ЛФК',                         500, false),
+(5, 'P024', 'Реовазография',                        1100, false),
+(1, 'P025', 'Гастроскопия',                         4500, true);   -- ни разу не выполнялась
+
+-- ---------------------------------------------------------------------
+-- 11. Выполненные процедуры (≈360)
+-- ---------------------------------------------------------------------
+INSERT INTO performed_procedures (admission_id, procedure_id, doctor_id, performed_at, charged_fee)
+SELECT a.admission_id,
+       pr.procedure_id,
+       CASE WHEN x.r1 < 0.7 THEN a.attending_doctor_id ELSE 2 + floor(x.r2 * 22)::int END,
+       a.admitted_at + (COALESCE(a.discharged_at, a.admitted_at + interval '3 days') - a.admitted_at) * x.r3,
+       round(pr.standard_fee * (0.9 + x.r4::numeric * 0.3), 0)
+FROM (
+    SELECT 1 + floor(random() * 120)::int AS adm_id,
+           1 + floor(random() * 23)::int  AS proc_id,
+           random() AS r1, random() AS r2, random() AS r3, random() AS r4
+    FROM generate_series(1, 350)
+) AS x
+JOIN admissions a  ON a.admission_id  = x.adm_id
+JOIN procedures pr ON pr.procedure_id = x.proc_id
+ORDER BY 4;
+
+-- Гарантируем, что у некоторых пациентов есть ВСЕ процедуры из набора {P001, P002, P007}
+INSERT INTO performed_procedures (admission_id, procedure_id, doctor_id, performed_at, charged_fee)
+SELECT a.admission_id, pr.procedure_id, a.attending_doctor_id,
+       a.admitted_at + interval '2 hours', pr.standard_fee
+FROM admissions a
+CROSS JOIN procedures pr
+WHERE a.admission_id IN (3, 10, 25)
+  AND pr.procedure_code IN ('P001', 'P002', 'P007');
+
+-- ---------------------------------------------------------------------
+-- 12. Лекарства (30)
+-- ---------------------------------------------------------------------
+INSERT INTO medications (med_name, dosage_form, unit_price, stock_qty) VALUES
+('Парацетамол 500 мг','tablet',8,2000),       ('Ибупрофен 400 мг','tablet',12,1500),
+('Амоксициллин 500 мг','capsule',25,800),     ('Азитромицин 250 мг','tablet',60,400),
+('Цефтриаксон 1 г','injection',150,300),      ('Омепразол 20 мг','capsule',15,1000),
+('Метформин 850 мг','tablet',10,1200),        ('Эналаприл 10 мг','tablet',6,1500),
+('Амлодипин 5 мг','tablet',9,1300),           ('Бисопролол 5 мг','tablet',14,900),
+('Аторвастатин 20 мг','tablet',22,700),       ('Аспирин кардио 100 мг','tablet',7,2500),
+('Клопидогрел 75 мг','tablet',35,500),        ('Гепарин 5000 ЕД','injection',180,200),
+('Инсулин гларгин','injection',950,120),      ('Сальбутамол ингалятор','syrup',320,150),
+('Преднизолон 5 мг','tablet',11,600),         ('Дексаметазон 4 мг','injection',45,400),
+('Лоратадин 10 мг','tablet',9,800),           ('Цетиризин 10 мг','tablet',10,700),
+('Амброксол сироп','syrup',140,250),          ('Метронидазол 250 мг','tablet',8,600),
+('Диклофенак гель','ointment',190,180),       ('Кеторолак 30 мг','injection',40,350),
+('Пантопразол 40 мг','tablet',28,500),        ('Фуросемид 40 мг','tablet',5,900),
+('Варфарин 2.5 мг','tablet',18,300),          ('Левофлоксацин 500 мг','tablet',75,260),
+('Витамин D3 2000 МЕ','capsule',12,1000),     ('Магния сульфат 25%','injection',30,300);
+
+-- ---------------------------------------------------------------------
+-- 13. Назначения (только для состоявшихся приёмов)
+-- ---------------------------------------------------------------------
+INSERT INTO prescriptions (appointment_id, medication_id, dosage, days, quantity)
+SELECT a.appointment_id,
+       1 + floor(random() * 30)::int,
+       (ARRAY['1 таб. 1 раз в день','1 таб. 2 раза в день','1 таб. 3 раза в день',
+              '1 инъекция в день','2 вдоха по необходимости'])[1 + floor(random() * 5)::int],
+       (ARRAY[3, 5, 7, 10, 14, 30])[1 + floor(random() * 6)::int],
+       1 + floor(random() * 3)::int
+FROM appointments a
+CROSS JOIN generate_series(1, 3) AS k
+WHERE a.status = 'completed' AND random() < 0.45
+ON CONFLICT (appointment_id, medication_id) DO NOTHING;
+
+-- ---------------------------------------------------------------------
+-- 14. Аллергии
+-- ---------------------------------------------------------------------
+INSERT INTO patient_allergies (patient_id, medication_id, severity, noted_at)
+SELECT 1 + floor(random() * 300)::int,
+       1 + floor(random() * 30)::int,
+       (ARRAY['mild','mild','moderate','severe'])[1 + floor(random() * 4)::int],
+       DATE '2023-01-01' + floor(random() * 1000)::int
+FROM generate_series(1, 90)
+ON CONFLICT (patient_id, medication_id) DO NOTHING;
+
+-- ---------------------------------------------------------------------
+-- 15. Счета: за каждый состоявшийся приём (приём + лекарства; quantity = упаковки по 10 ед.)
+--     и за каждую завершённую госпитализацию (процедуры + палата)
+-- ---------------------------------------------------------------------
+INSERT INTO invoices (patient_id, admission_id, appointment_id, issued_at, total_amount)
+SELECT patient_id, admission_id, appointment_id, issued_at, total_amount
+FROM (
+    SELECT a.patient_id, NULL::int AS admission_id, a.appointment_id,
+           a.scheduled_at + interval '1 hour' AS issued_at,
+           a.consultation_fee + COALESCE((SELECT SUM(pr.quantity * m.unit_price * 10)
+                                          FROM prescriptions pr
+                                          JOIN medications m USING (medication_id)
+                                          WHERE pr.appointment_id = a.appointment_id), 0) AS total_amount
+    FROM appointments a
+    WHERE a.status = 'completed'
+    UNION ALL
+    SELECT ad.patient_id, ad.admission_id, NULL,
+           ad.discharged_at,
+           COALESCE((SELECT SUM(pp.charged_fee) FROM performed_procedures pp
+                     WHERE pp.admission_id = ad.admission_id), 0)
+         + COALESCE((SELECT SUM(GREATEST(1, ceil(EXTRACT(EPOCH FROM (ba.end_at - ba.start_at)) / 86400)) * r.daily_rate)
+                     FROM bed_assignments ba JOIN rooms r USING (room_id)
+                     WHERE ba.admission_id = ad.admission_id), 0)
+    FROM admissions ad
+    WHERE ad.status = 'discharged'
+) AS src
+ORDER BY issued_at;
+
+-- ---------------------------------------------------------------------
+-- 16. Платежи: ~55% оплачено одним платежом, ~13% двумя,
+--     ~17% частично, ~15% не оплачено + неуспешные попытки оплаты
+-- ---------------------------------------------------------------------
+CREATE TEMP TABLE tmp_inv AS
+SELECT invoice_id, total_amount, issued_at, random() AS r, random() AS r2
+FROM invoices;
+
+INSERT INTO payments (invoice_id, paid_at, amount, method, payment_status)
+SELECT invoice_id, paid_at, amount, method, payment_status
+FROM (
+    -- полная оплата одним платежом
+    SELECT invoice_id, LEAST(issued_at + (floor(r2 * 10) || ' days')::interval, TIMESTAMP '2026-12-01') AS paid_at,
+           total_amount AS amount,
+           (ARRAY['cash','card','transfer'])[1 + floor(r2 * 3)::int] AS method, 'success' AS payment_status
+    FROM tmp_inv WHERE r < 0.55
+    UNION ALL
+    -- полная оплата двумя платежами: 1-й
+    SELECT invoice_id, issued_at + interval '1 day', round(total_amount / 2, 2), 'card', 'success'
+    FROM tmp_inv WHERE r >= 0.55 AND r < 0.68
+    UNION ALL
+    -- 2-й платёж (остаток)
+    SELECT invoice_id, LEAST(issued_at + interval '20 days', TIMESTAMP '2026-12-01'),
+           total_amount - round(total_amount / 2, 2), 'transfer', 'success'
+    FROM tmp_inv WHERE r >= 0.55 AND r < 0.68
+    UNION ALL
+    -- частичная оплата 30–70 %
+    SELECT invoice_id, issued_at + interval '2 days', round(total_amount * (0.3 + r2::numeric * 0.4), 2), 'cash', 'success'
+    FROM tmp_inv WHERE r >= 0.68 AND r < 0.85
+    UNION ALL
+    -- неуспешные попытки оплаты
+    SELECT invoice_id, issued_at + interval '3 hours', total_amount, 'card', 'failed'
+    FROM tmp_inv WHERE r >= 0.80 AND r < 0.95
+) AS p
+WHERE amount > 0
+ORDER BY paid_at;
+
+-- Статус счёта рассчитываем по успешным платежам
+UPDATE invoices i
+SET status = CASE WHEN COALESCE(s.paid, 0) >= i.total_amount THEN 'paid'
+                  WHEN COALESCE(s.paid, 0) > 0              THEN 'partial'
+                  ELSE 'unpaid' END
+FROM (SELECT inv.invoice_id,
+             (SELECT SUM(amount) FROM payments p
+              WHERE p.invoice_id = inv.invoice_id AND p.payment_status = 'success') AS paid
+      FROM invoices inv) AS s
+WHERE s.invoice_id = i.invoice_id;
+
+DROP TABLE tmp_inv;
+
+-- Обновляем статистику для планировщика
+ANALYZE;
+
+-- ---------------------------------------------------------------------
+-- Проверка: количество записей в каждой таблице
+-- ---------------------------------------------------------------------
+SELECT 'departments' AS table_name, COUNT(*) AS rows FROM departments
+UNION ALL SELECT 'doctors',              COUNT(*) FROM doctors
+UNION ALL SELECT 'patients',             COUNT(*) FROM patients
+UNION ALL SELECT 'medical_cards',        COUNT(*) FROM medical_cards
+UNION ALL SELECT 'appointments',         COUNT(*) FROM appointments
+UNION ALL SELECT 'rooms',                COUNT(*) FROM rooms
+UNION ALL SELECT 'admissions',           COUNT(*) FROM admissions
+UNION ALL SELECT 'bed_assignments',      COUNT(*) FROM bed_assignments
+UNION ALL SELECT 'procedure_categories', COUNT(*) FROM procedure_categories
+UNION ALL SELECT 'procedures',           COUNT(*) FROM procedures
+UNION ALL SELECT 'performed_procedures', COUNT(*) FROM performed_procedures
+UNION ALL SELECT 'medications',          COUNT(*) FROM medications
+UNION ALL SELECT 'prescriptions',        COUNT(*) FROM prescriptions
+UNION ALL SELECT 'patient_allergies',    COUNT(*) FROM patient_allergies
+UNION ALL SELECT 'invoices',             COUNT(*) FROM invoices
+UNION ALL SELECT 'payments',             COUNT(*) FROM payments
+ORDER BY 1;
+-- =====================================================================
+-- 04_basic_queries.sql — запросы 1–25
+--   1–5   SELECT, WHERE, DISTINCT, ORDER BY
+--   6–10  INSERT, UPDATE, DELETE
+--   11–15 BETWEEN, IN, LIKE, CASE, COALESCE
+--   16–20 COUNT, SUM, AVG, MIN, MAX
+--   21–25 GROUP BY, HAVING
+-- В DBeaver: ставьте курсор в запрос и жмите Ctrl+Enter (⌘+Enter на Mac) —
+-- выполнится один запрос; результат → скриншот в папку screenshots.
+-- =====================================================================
+
+-- Q1. Список всех активных врачей по алфавиту
+SELECT doctor_id, full_name, specialty, hire_date
+FROM doctors
+WHERE active = true
+ORDER BY full_name;
+
+-- Q2. Уникальные города, из которых приходят пациенты
+SELECT DISTINCT city
+FROM patients
+ORDER BY city;
+
+-- Q3. Пациентки (женщины) старше 60 лет, сначала самые старшие
+SELECT patient_id, full_name, date_of_birth,
+       date_part('year', age(current_date, date_of_birth)) AS age_years
+FROM patients
+WHERE gender = 'F'
+  AND date_of_birth < current_date - interval '60 years'
+ORDER BY date_of_birth;
+
+-- Q4. 10 самых дорогих процедур прайс-листа
+SELECT procedure_code, procedure_name, standard_fee
+FROM procedures
+ORDER BY standard_fee DESC
+FETCH FIRST 10 ROWS ONLY;
+
+-- Q5. Отменённые приёмы за ноябрь 2026, по дате
+SELECT appointment_id, patient_id, doctor_id, scheduled_at
+FROM appointments
+WHERE status = 'cancelled'
+  AND scheduled_at >= DATE '2026-11-01' AND scheduled_at < DATE '2026-12-01'
+ORDER BY scheduled_at;
+
+-- ---------------------------------------------------------------------
+-- Q6. INSERT: регистрация нового пациента (RETURNING показывает созданный id)
+INSERT INTO patients (full_name, date_of_birth, gender, city, phone, national_id)
+VALUES ('Тестов Тест Тестович', DATE '1995-05-05', 'M', 'Бишкек', '+996555123456', 'TEST0000000001')
+RETURNING patient_id, full_name, registered_at;
+
+-- Q7. INSERT: запись этого пациента на приём к терапевту (врач 2)
+INSERT INTO appointments (patient_id, doctor_id, scheduled_at, consultation_fee)
+SELECT patient_id, 2, TIMESTAMP '2027-06-10 10:00', 1800
+FROM patients WHERE national_id = 'TEST0000000001'
+RETURNING appointment_id, status;
+
+-- Q8. UPDATE: пациент пришёл — приём завершён
+UPDATE appointments
+SET status = 'completed'
+WHERE patient_id = (SELECT patient_id FROM patients WHERE national_id = 'TEST0000000001')
+RETURNING appointment_id, status;
+
+-- Q9. UPDATE: индексация цен на лекарства дешевле 10 сом на 5 %
+UPDATE medications
+SET unit_price = round(unit_price * 1.05, 2)
+WHERE unit_price < 10
+RETURNING med_name, unit_price;
+
+-- Q10. DELETE: удаляем тестовые данные (сначала дочерние строки — из-за ON DELETE RESTRICT)
+DELETE FROM appointments
+WHERE patient_id = (SELECT patient_id FROM patients WHERE national_id = 'TEST0000000001');
+DELETE FROM patients
+WHERE national_id = 'TEST0000000001'
+RETURNING patient_id, full_name;
+
+-- ---------------------------------------------------------------------
+-- Q11. BETWEEN: процедуры стоимостью от 1 000 до 5 000 сом
+SELECT procedure_code, procedure_name, standard_fee
+FROM procedures
+WHERE standard_fee BETWEEN 1000 AND 5000
+ORDER BY standard_fee;
+
+-- Q12. IN: врачи-хирурги и травматологи
+SELECT full_name, specialty, department_id
+FROM doctors
+WHERE specialty IN ('Хирург', 'Травматолог')
+ORDER BY specialty, full_name;
+
+-- Q13. LIKE: пациенты с фамилией на «Асанов» (Асанов / Асанова) — ILIKE не зависит от регистра
+SELECT patient_id, full_name, city
+FROM patients
+WHERE full_name ILIKE 'асанов%'
+ORDER BY full_name;
+
+-- Q14. CASE: возрастная группа пациента
+SELECT patient_id, full_name,
+       CASE
+           WHEN age(date_of_birth) < interval '18 years' THEN 'Ребёнок'
+           WHEN age(date_of_birth) < interval '60 years' THEN 'Взрослый'
+           ELSE 'Пожилой'
+       END AS age_group
+FROM patients
+ORDER BY patient_id
+LIMIT 20;
+
+-- Q15. COALESCE: телефон или e-mail, а если нет ни того ни другого — «нет контактов»
+SELECT patient_id, full_name,
+       COALESCE(phone, email, 'нет контактов') AS contact
+FROM patients
+WHERE phone IS NULL
+ORDER BY patient_id;
+
+-- ---------------------------------------------------------------------
+-- Q16. COUNT: сколько приёмов в каждом статусе (+ общее количество)
+SELECT COUNT(*)                                        AS all_appointments,
+       COUNT(*) FILTER (WHERE status = 'completed')    AS completed,
+       COUNT(*) FILTER (WHERE status = 'cancelled')    AS cancelled,
+       COUNT(*) FILTER (WHERE status = 'no_show')      AS no_show,
+       COUNT(*) FILTER (WHERE status = 'scheduled')    AS scheduled
+FROM appointments;
+
+-- Q17. SUM: общая выручка (успешные платежи) за 2025 год
+SELECT SUM(amount) AS revenue_2025
+FROM payments
+WHERE payment_status = 'success'
+  AND paid_at >= DATE '2025-01-01' AND paid_at < DATE '2026-01-01';
+
+-- Q18. AVG: средняя длительность госпитализации (дни) для выписанных
+SELECT round(AVG(EXTRACT(EPOCH FROM (discharged_at - admitted_at)) / 86400), 1) AS avg_stay_days
+FROM admissions
+WHERE discharged_at IS NOT NULL;
+
+-- Q19. MIN / MAX: самый дешёвый и самый дорогой счёт
+SELECT MIN(total_amount) AS min_invoice, MAX(total_amount) AS max_invoice
+FROM invoices;
+
+-- Q20. Все агрегаты сразу по стоимости консультаций завершённых приёмов
+SELECT COUNT(*) AS cnt, SUM(consultation_fee) AS total,
+       round(AVG(consultation_fee), 2) AS avg_fee,
+       MIN(consultation_fee) AS min_fee, MAX(consultation_fee) AS max_fee
+FROM appointments
+WHERE status = 'completed';
+
+-- ---------------------------------------------------------------------
+-- Q21. GROUP BY: количество пациентов по городам
+SELECT city, COUNT(*) AS patients
+FROM patients
+GROUP BY city
+ORDER BY patients DESC;
+
+-- Q22. GROUP BY: число приёмов по месяцам
+SELECT date_trunc('month', scheduled_at)::date AS month, COUNT(*) AS appointments
+FROM appointments
+GROUP BY 1
+ORDER BY 1;
+
+-- Q23. HAVING: врачи, у которых больше 25 завершённых приёмов
+SELECT doctor_id, COUNT(*) AS completed
+FROM appointments
+WHERE status = 'completed'
+GROUP BY doctor_id
+HAVING COUNT(*) > 25
+ORDER BY completed DESC;
+
+-- Q24. HAVING: пациенты, которые не пришли на приём 2 и более раз
+SELECT patient_id, COUNT(*) AS no_shows
+FROM appointments
+WHERE status = 'no_show'
+GROUP BY patient_id
+HAVING COUNT(*) >= 2
+ORDER BY no_shows DESC;
+
+-- Q25. [Обяз. задача 11] Поиск дубликатов: одинаковые ФИО + дата рождения
+SELECT full_name, date_of_birth, COUNT(*) AS copies,
+       string_agg(patient_id::text, ', ' ORDER BY patient_id) AS patient_ids
+FROM patients
+GROUP BY full_name, date_of_birth
+HAVING COUNT(*) > 1
+ORDER BY full_name;
+-- =====================================================================
+-- 05_advanced_queries.sql — запросы 26–60
+--   26–35 JOIN | 36–40 подзапросы | 41–45 UNION/INTERSECT/EXCEPT
+--   46–50 CTE  | 51–60 оконные функции
+-- Метка [Задача N] = номер обязательной продвинутой задачи из методички.
+-- Задача 11 (поиск дубликатов) — запрос Q25 в файле 04_basic_queries.sql.
+-- =====================================================================
+
+-- ========================== JOIN (26–35) ==============================
+
+-- Q26. INNER JOIN: приёмы с именами пациента и врача
+SELECT a.appointment_id, a.scheduled_at, p.full_name AS patient, d.full_name AS doctor, a.status
+FROM appointments a
+JOIN patients p ON p.patient_id = a.patient_id
+JOIN doctors  d ON d.doctor_id  = a.doctor_id
+ORDER BY a.scheduled_at DESC
+LIMIT 20;
+
+-- Q27. LEFT JOIN: все врачи и число их приёмов (врачи без приёмов → 0)
+--      COUNT(a.appointment_id), а не COUNT(*): иначе пустая строка LEFT JOIN посчиталась бы как 1
+SELECT d.doctor_id, d.full_name, COUNT(a.appointment_id) AS appointments
+FROM doctors d
+LEFT JOIN appointments a ON a.doctor_id = d.doctor_id
+GROUP BY d.doctor_id, d.full_name
+ORDER BY appointments;
+
+-- Q28. [Задача 1] Соединение 4 таблиц: приём – пациент – врач – отделение
+SELECT a.appointment_id, a.scheduled_at::date AS date, p.full_name AS patient,
+       d.full_name AS doctor, dep.department_name, a.consultation_fee
+FROM appointments a
+JOIN patients    p   ON p.patient_id      = a.patient_id
+JOIN doctors     d   ON d.doctor_id       = a.doctor_id
+JOIN departments dep ON dep.department_id = d.department_id
+WHERE a.status = 'completed'
+ORDER BY a.scheduled_at DESC
+LIMIT 25;
+
+-- Q29. RIGHT JOIN: все отделения, даже без врачей (отделение «Реабилитация»)
+SELECT dep.department_name, d.full_name AS doctor
+FROM doctors d
+RIGHT JOIN departments dep ON dep.department_id = d.department_id
+ORDER BY dep.department_id, d.full_name;
+
+-- Q30. [Задача 2] Соединение 6+ таблиц: процедура – категория – госпитализация – пациент – врач – отделение
+SELECT pp.performed_id, pp.performed_at::date AS date, pat.full_name AS patient,
+       pr.procedure_name, pc.category_name, doc.full_name AS doctor,
+       dep.department_name, pp.charged_fee
+FROM performed_procedures pp
+JOIN procedures           pr  ON pr.procedure_id   = pp.procedure_id
+JOIN procedure_categories pc  ON pc.category_id    = pr.category_id
+JOIN admissions           adm ON adm.admission_id  = pp.admission_id
+JOIN patients             pat ON pat.patient_id    = adm.patient_id
+JOIN doctors              doc ON doc.doctor_id     = pp.doctor_id
+JOIN departments          dep ON dep.department_id = doc.department_id
+ORDER BY pp.performed_at DESC
+LIMIT 25;
+
+-- Q31. FULL OUTER JOIN: палаты без пациентов и госпитализации без палаты в одном отчёте
+SELECT r.room_number, ba.admission_id AS admission_in_room, adm.admission_id AS admission,
+       CASE WHEN r.room_id IS NULL THEN 'Госпитализация без палаты'
+            WHEN adm.admission_id IS NULL THEN 'Палата не использовалась'
+            ELSE 'OK' END AS note
+FROM rooms r
+FULL JOIN bed_assignments ba ON ba.room_id = r.room_id
+FULL JOIN admissions adm     ON adm.admission_id = ba.admission_id
+WHERE r.room_id IS NULL OR adm.admission_id IS NULL
+ORDER BY note, r.room_number, adm.admission_id;
+
+-- Q32. SELF JOIN: врач и его непосредственный руководитель
+SELECT d.full_name AS doctor, d.specialty, s.full_name AS supervisor
+FROM doctors d
+LEFT JOIN doctors s ON s.doctor_id = d.supervisor_id
+ORDER BY s.full_name NULLS FIRST, d.full_name;
+
+-- Q33. [Задача 3] Записи без соответствия: пациенты, которые ни разу не записывались на приём
+SELECT p.patient_id, p.full_name, p.registered_at::date
+FROM patients p
+LEFT JOIN appointments a ON a.patient_id = p.patient_id
+WHERE a.appointment_id IS NULL
+ORDER BY p.patient_id;
+
+-- Q34. CROSS JOIN: сетка «отделение × статус приёма» со всеми комбинациями (в т.ч. нулевыми)
+SELECT dep.department_name, s.status, COUNT(a.appointment_id) AS cnt
+FROM departments dep
+CROSS JOIN (VALUES ('completed'), ('cancelled'), ('no_show'), ('scheduled')) AS s(status)
+LEFT JOIN doctors d      ON d.department_id = dep.department_id
+LEFT JOIN appointments a ON a.doctor_id = d.doctor_id AND a.status = s.status
+GROUP BY dep.department_id, dep.department_name, s.status
+ORDER BY dep.department_id, s.status;
+
+-- Q35. JOIN без «задвоения» сумм: счёт + сумма успешных платежей (платежи агрегируются ДО соединения)
+SELECT i.invoice_id, p.full_name, i.total_amount,
+       COALESCE(pay.paid, 0)                  AS paid,
+       i.total_amount - COALESCE(pay.paid, 0) AS balance, i.status
+FROM invoices i
+JOIN patients p ON p.patient_id = i.patient_id
+LEFT JOIN (SELECT invoice_id, SUM(amount) AS paid
+           FROM payments WHERE payment_status = 'success'
+           GROUP BY invoice_id) AS pay ON pay.invoice_id = i.invoice_id
+WHERE i.status <> 'paid'
+ORDER BY balance DESC
+LIMIT 20;
+
+-- ======================= Подзапросы (36–40) ===========================
+
+-- Q36. Скалярный подзапрос: процедуры дороже средней цены и разница со средней
+SELECT procedure_name, standard_fee,
+       round(standard_fee - (SELECT AVG(standard_fee) FROM procedures), 2) AS diff_from_avg
+FROM procedures
+WHERE standard_fee > (SELECT AVG(standard_fee) FROM procedures)
+ORDER BY standard_fee DESC;
+
+-- Q37. [Задачи 4 и 12] Коррелированный подзапрос: процедуры дороже средней по СВОЕЙ категории
+SELECT p.procedure_name, p.category_id, p.standard_fee
+FROM procedures p
+WHERE p.standard_fee > (SELECT AVG(p2.standard_fee)
+                        FROM procedures p2
+                        WHERE p2.category_id = p.category_id)   -- ссылка на внешний запрос
+ORDER BY p.category_id, p.standard_fee DESC;
+
+-- Q38. [Задача 5] Вторая по величине (различная) цена процедуры — без LIMIT
+SELECT MAX(standard_fee) AS second_highest_fee
+FROM procedures
+WHERE standard_fee < (SELECT MAX(standard_fee) FROM procedures);
+
+-- Q39. [Задача 14] EXISTS и NOT EXISTS:
+--      врачи, у которых были приёмы в ноябре 2026, и врачи без единого приёма
+SELECT d.full_name, 'был приём в ноябре 2026' AS note
+FROM doctors d
+WHERE EXISTS (SELECT 1 FROM appointments a
+              WHERE a.doctor_id = d.doctor_id
+                AND a.scheduled_at >= DATE '2026-11-01' AND a.scheduled_at < DATE '2026-12-01')
+UNION ALL
+SELECT d.full_name, 'нет ни одного приёма'
+FROM doctors d
+WHERE NOT EXISTS (SELECT 1 FROM appointments a WHERE a.doctor_id = d.doctor_id)
+ORDER BY note, full_name;
+
+-- Q40. [Задача 13] Подзапрос с вложенностью 3+ уровня:
+--      пациенты, которые были на приёме у врачей отделений, входящих в «Терапевтический блок»
+SELECT patient_id, full_name
+FROM patients
+WHERE patient_id IN (                                       -- уровень 1
+    SELECT patient_id FROM appointments
+    WHERE doctor_id IN (                                    -- уровень 2
+        SELECT doctor_id FROM doctors
+        WHERE department_id IN (                            -- уровень 3
+            SELECT department_id FROM departments
+            WHERE parent_department_id = (                  -- уровень 4
+                SELECT department_id FROM departments
+                WHERE department_name = 'Терапевтический блок'))))
+ORDER BY patient_id
+LIMIT 20;
+
+-- ================ UNION / INTERSECT / EXCEPT (41–45) ==================
+
+-- Q41. UNION: единый список e-mail (врачи + пациенты), без повторов
+SELECT email, 'врач' AS who FROM doctors
+UNION
+SELECT email, 'пациент' FROM patients WHERE email IS NOT NULL
+ORDER BY who, email
+LIMIT 30;
+
+-- Q42. UNION ALL: хронология всех событий пациента №5 (приёмы + госпитализации)
+SELECT scheduled_at AS event_time, 'Приём: ' || status AS event
+FROM appointments WHERE patient_id = 5
+UNION ALL
+SELECT admitted_at, 'Госпитализация: ' || diagnosis
+FROM admissions WHERE patient_id = 5
+ORDER BY event_time;
+
+-- Q43. INTERSECT: пациенты, у которых были И приёмы, И госпитализации
+SELECT patient_id FROM appointments
+INTERSECT
+SELECT patient_id FROM admissions
+ORDER BY patient_id;
+
+-- Q44. EXCEPT: пациенты, ходившие на приём, но ни разу не госпитализированные
+SELECT patient_id FROM appointments
+EXCEPT
+SELECT patient_id FROM admissions
+ORDER BY patient_id;
+
+-- Q45. EXCEPT: активные процедуры, которые ни разу не выполнялись
+SELECT procedure_id, procedure_name FROM procedures WHERE active
+EXCEPT
+SELECT pr.procedure_id, pr.procedure_name
+FROM procedures pr JOIN performed_procedures pp ON pp.procedure_id = pr.procedure_id;
+
+-- ============================ CTE (46–50) =============================
+
+-- Q46. CTE: нагрузка врачей и врачи с нагрузкой выше средней
+WITH workload AS (
+    SELECT doctor_id, COUNT(*) AS completed
+    FROM appointments
+    WHERE status = 'completed'
+    GROUP BY doctor_id
+)
+SELECT d.full_name, w.completed
+FROM workload w
+JOIN doctors d USING (doctor_id)
+WHERE w.completed > (SELECT AVG(completed) FROM workload)
+ORDER BY w.completed DESC;
+
+-- Q47. Несколько CTE: выставлено vs оплачено по месяцам
+WITH billed AS (
+    SELECT date_trunc('month', issued_at)::date AS month, SUM(total_amount) AS billed
+    FROM invoices GROUP BY 1
+), paid AS (
+    SELECT date_trunc('month', paid_at)::date AS month, SUM(amount) AS paid
+    FROM payments WHERE payment_status = 'success' GROUP BY 1
+)
+SELECT COALESCE(b.month, p.month) AS month, b.billed, p.paid
+FROM billed b
+FULL JOIN paid p ON p.month = b.month
+ORDER BY 1;
+
+-- Q48. CTE: должники — пациенты с суммарным непогашенным остатком
+WITH balances AS (
+    SELECT i.patient_id,
+           i.total_amount - COALESCE((SELECT SUM(amount) FROM payments p
+                                      WHERE p.invoice_id = i.invoice_id
+                                        AND p.payment_status = 'success'), 0) AS balance
+    FROM invoices i
+)
+SELECT pt.full_name, SUM(b.balance) AS debt
+FROM balances b
+JOIN patients pt USING (patient_id)
+GROUP BY pt.patient_id, pt.full_name
+HAVING SUM(b.balance) > 0
+ORDER BY debt DESC
+LIMIT 15;
+
+-- Q49. [Задача 15] Рекурсивный CTE: иерархия отделений (уровень и полный путь)
+WITH RECURSIVE dept_tree AS (
+    SELECT department_id, department_name, 1 AS level,
+           department_name::text AS path
+    FROM departments
+    WHERE parent_department_id IS NULL                 -- корень
+    UNION ALL
+    SELECT d.department_id, d.department_name, t.level + 1,
+           t.path || ' → ' || d.department_name
+    FROM departments d
+    JOIN dept_tree t ON d.parent_department_id = t.department_id
+)
+SELECT repeat('    ', level - 1) || department_name AS tree, level, path
+FROM dept_tree
+ORDER BY path;
+
+-- Q50. Рекурсивный CTE: цепочка подчинения врачей (от главврача вниз)
+WITH RECURSIVE chain AS (
+    SELECT doctor_id, full_name, supervisor_id, 0 AS depth, full_name::text AS chain
+    FROM doctors WHERE supervisor_id IS NULL
+    UNION ALL
+    SELECT d.doctor_id, d.full_name, d.supervisor_id, c.depth + 1,
+           c.chain || ' → ' || d.full_name
+    FROM doctors d JOIN chain c ON d.supervisor_id = c.doctor_id
+)
+SELECT depth, full_name, chain
+FROM chain
+ORDER BY chain;
+
+-- ====================== Оконные функции (51–60) =======================
+
+-- Q51. [Задача 16] ROW_NUMBER: порядковый номер визита каждого пациента
+SELECT patient_id, appointment_id, scheduled_at,
+       ROW_NUMBER() OVER (PARTITION BY patient_id ORDER BY scheduled_at) AS visit_no
+FROM appointments
+WHERE patient_id <= 10
+ORDER BY patient_id, visit_no;
+
+-- Q52. [Задача 17] RANK и DENSE_RANK: рейтинг процедур по цене внутри категории
+SELECT pc.category_name, p.procedure_name, p.standard_fee,
+       RANK()       OVER w AS rnk,
+       DENSE_RANK() OVER w AS dense_rnk
+FROM procedures p
+JOIN procedure_categories pc USING (category_id)
+WINDOW w AS (PARTITION BY pc.category_name ORDER BY p.standard_fee DESC)
+ORDER BY pc.category_name, rnk;
+
+-- Q53. [Задача 6] Топ-3 процедуры по выручке в каждой категории
+WITH proc_revenue AS (
+    SELECT pc.category_name, pr.procedure_name, SUM(pp.charged_fee) AS revenue,
+           DENSE_RANK() OVER (PARTITION BY pc.category_name ORDER BY SUM(pp.charged_fee) DESC) AS rnk
+    FROM performed_procedures pp
+    JOIN procedures pr           USING (procedure_id)
+    JOIN procedure_categories pc USING (category_id)
+    GROUP BY pc.category_name, pr.procedure_name
+)
+SELECT category_name, procedure_name, revenue, rnk
+FROM proc_revenue
+WHERE rnk <= 3
+ORDER BY category_name, rnk;
+
+-- Q54. [Задача 7] Доля выручки каждой категории процедур в общей выручке, %
+SELECT pc.category_name,
+       SUM(pp.charged_fee) AS revenue,
+       round(100.0 * SUM(pp.charged_fee) / SUM(SUM(pp.charged_fee)) OVER (), 2) AS share_pct
+FROM performed_procedures pp
+JOIN procedures pr           USING (procedure_id)
+JOIN procedure_categories pc USING (category_id)
+GROUP BY pc.category_name
+ORDER BY revenue DESC;
+
+-- Q55. [Задача 8] Накопительный итог поступлений по месяцам
+WITH m AS (
+    SELECT date_trunc('month', paid_at)::date AS month, SUM(amount) AS month_income
+    FROM payments
+    WHERE payment_status = 'success'
+    GROUP BY 1
+)
+SELECT month, month_income,
+       SUM(month_income) OVER (ORDER BY month) AS running_total
+FROM m
+ORDER BY month;
+
+-- Q56. [Задача 9] Сравнение текущего и предыдущего месяца (число приёмов)
+WITH m AS (
+    SELECT date_trunc('month', scheduled_at)::date AS month, COUNT(*) AS cnt
+    FROM appointments GROUP BY 1
+)
+SELECT month, cnt,
+       LAG(cnt) OVER (ORDER BY month)       AS prev_month_cnt,
+       cnt - LAG(cnt) OVER (ORDER BY month) AS difference
+FROM m
+ORDER BY month;
+
+-- Q57. [Задача 10] Рост / падение выручки от консультаций в % к предыдущему месяцу
+WITH m AS (
+    SELECT date_trunc('month', scheduled_at)::date AS month, SUM(consultation_fee) AS revenue
+    FROM appointments WHERE status = 'completed' GROUP BY 1
+)
+SELECT month, revenue,
+       round(100.0 * (revenue - LAG(revenue) OVER (ORDER BY month))
+                   / NULLIF(LAG(revenue) OVER (ORDER BY month), 0), 1) AS growth_pct
+FROM m
+ORDER BY month;
+
+-- Q58. [Задача 18] LAG и LEAD: предыдущий и следующий визит пациента, интервал в днях
+SELECT patient_id, scheduled_at::date AS visit,
+       LAG(scheduled_at::date)  OVER w AS prev_visit,
+       LEAD(scheduled_at::date) OVER w AS next_visit,
+       scheduled_at::date - LAG(scheduled_at::date) OVER w AS days_since_prev
+FROM appointments
+WHERE patient_id BETWEEN 1 AND 5
+WINDOW w AS (PARTITION BY patient_id ORDER BY scheduled_at)
+ORDER BY patient_id, visit;
+
+-- Q59. [Задача 19] Скользящее среднее числа приёмов за 3 месяца
+WITH m AS (
+    SELECT date_trunc('month', scheduled_at)::date AS month, COUNT(*) AS cnt
+    FROM appointments GROUP BY 1
+)
+SELECT month, cnt,
+       round(AVG(cnt) OVER (ORDER BY month ROWS BETWEEN 2 PRECEDING AND CURRENT ROW), 1) AS moving_avg_3m
+FROM m
+ORDER BY month;
+
+-- Q60. [Задача 20] Аналитический отчёт (CTE + JOIN + агрегаты + оконные функции):
+--      эффективность отделений, рейтинг и доля в выручке больницы
+WITH appt AS (
+    SELECT d.department_id,
+           COUNT(*) FILTER (WHERE a.status = 'completed') AS completed_appts,
+           COUNT(DISTINCT a.patient_id)                   AS unique_patients,
+           SUM(a.consultation_fee) FILTER (WHERE a.status = 'completed') AS consult_revenue
+    FROM appointments a JOIN doctors d USING (doctor_id)
+    GROUP BY d.department_id
+), proc AS (
+    SELECT d.department_id, COUNT(*) AS procedures_done, SUM(pp.charged_fee) AS proc_revenue
+    FROM performed_procedures pp JOIN doctors d USING (doctor_id)
+    GROUP BY d.department_id
+)
+SELECT dep.department_name,
+       COALESCE(a.completed_appts, 0)  AS completed_appts,
+       COALESCE(a.unique_patients, 0)  AS unique_patients,
+       COALESCE(p.procedures_done, 0)  AS procedures_done,
+       COALESCE(a.consult_revenue, 0) + COALESCE(p.proc_revenue, 0) AS total_revenue,
+       RANK() OVER (ORDER BY COALESCE(a.consult_revenue, 0) + COALESCE(p.proc_revenue, 0) DESC) AS revenue_rank,
+       round(100.0 * (COALESCE(a.consult_revenue, 0) + COALESCE(p.proc_revenue, 0))
+             / SUM(COALESCE(a.consult_revenue, 0) + COALESCE(p.proc_revenue, 0)) OVER (), 2) AS revenue_share_pct
+FROM departments dep
+LEFT JOIN appt a ON a.department_id = dep.department_id
+LEFT JOIN proc p ON p.department_id = dep.department_id
+ORDER BY revenue_rank;
+-- =====================================================================
+-- 06_views.sql — 5 представлений (каждое ≥ 2 таблиц, одно — 7 таблиц)
+-- =====================================================================
+
+-- V1. Общая информация об объектах: карточка пациента (3 таблицы)
+CREATE OR REPLACE VIEW v_patient_overview AS
+SELECT p.patient_id,
+       p.full_name,
+       p.date_of_birth,
+       date_part('year', age(p.date_of_birth))::int AS age_years,
+       p.city,
+       mc.blood_type,
+       mc.chronic_conditions,
+       (SELECT COUNT(*) FROM appointments a
+         WHERE a.patient_id = p.patient_id AND a.status = 'completed') AS completed_visits,
+       (SELECT MAX(a.scheduled_at) FROM appointments a
+         WHERE a.patient_id = p.patient_id AND a.status = 'completed') AS last_visit
+FROM patients p
+LEFT JOIN medical_cards mc ON mc.patient_id = p.patient_id;
+
+-- V2. Статистика по категориям процедур (3 таблицы)
+CREATE OR REPLACE VIEW v_category_stats AS
+SELECT pc.category_id,
+       pc.category_name,
+       COUNT(DISTINCT pr.procedure_id)   AS procedures_in_price_list,
+       COUNT(pp.performed_id)            AS times_performed,
+       COALESCE(SUM(pp.charged_fee), 0) AS revenue,
+       round(AVG(pp.charged_fee), 2)     AS avg_charged_fee
+FROM procedure_categories pc
+LEFT JOIN procedures pr           ON pr.category_id  = pc.category_id
+LEFT JOIN performed_procedures pp ON pp.procedure_id = pr.procedure_id
+GROUP BY pc.category_id, pc.category_name;
+
+-- V3. Финансовый отчёт: счёт, оплачено, остаток, состояние (3 таблицы)
+--     Платежи агрегируются в подзапросе, чтобы суммы не «задваивались».
+CREATE OR REPLACE VIEW v_invoice_balance AS
+SELECT i.invoice_id,
+       i.patient_id,
+       p.full_name                               AS patient,
+       i.issued_at,
+       CASE WHEN i.admission_id IS NOT NULL THEN 'Стационар' ELSE 'Приём' END AS source,
+       i.total_amount                            AS billed,
+       COALESCE(pay.paid, 0)                     AS paid,
+       i.total_amount - COALESCE(pay.paid, 0)    AS balance,
+       CASE WHEN COALESCE(pay.paid, 0) = 0             THEN 'Не оплачен'
+            WHEN COALESCE(pay.paid, 0) < i.total_amount THEN 'Частично оплачен'
+            ELSE 'Оплачен' END                   AS payment_state
+FROM invoices i
+JOIN patients p ON p.patient_id = i.patient_id
+LEFT JOIN (SELECT invoice_id, SUM(amount) AS paid
+           FROM payments
+           WHERE payment_status = 'success'
+           GROUP BY invoice_id) AS pay ON pay.invoice_id = i.invoice_id;
+
+-- V4. Активность за период: все выполненные процедуры с деталями (7 таблиц).
+--     Период задаётся при запросе к представлению через WHERE performed_at ...
+CREATE OR REPLACE VIEW v_procedure_activity AS
+SELECT pp.performed_id,
+       pp.performed_at,
+       pat.patient_id,
+       pat.full_name      AS patient,
+       adm.admission_id,
+       adm.diagnosis,
+       pr.procedure_name,
+       pc.category_name,
+       doc.full_name      AS doctor,
+       dep.department_name,
+       pp.charged_fee
+FROM performed_procedures pp
+JOIN procedures           pr  ON pr.procedure_id   = pp.procedure_id
+JOIN procedure_categories pc  ON pc.category_id    = pr.category_id
+JOIN admissions           adm ON adm.admission_id  = pp.admission_id
+JOIN patients             pat ON pat.patient_id    = adm.patient_id
+JOIN doctors              doc ON doc.doctor_id     = pp.doctor_id
+JOIN departments          dep ON dep.department_id = doc.department_id;
+
+-- V5. Представление для ограниченного доступа: справочник врачей
+--     БЕЗ зарплаты и e-mail (роль hospital_viewer получит доступ только к нему, см. 12_security.sql)
+CREATE OR REPLACE VIEW v_doctor_directory AS
+SELECT d.doctor_id,
+       d.full_name,
+       d.specialty,
+       dep.department_name,
+       d.active
+FROM doctors d
+JOIN departments dep ON dep.department_id = d.department_id;
+
+-- ---------------------------------------------------------------------
+-- Проверка представлений
+-- ---------------------------------------------------------------------
+SELECT * FROM v_patient_overview ORDER BY completed_visits DESC LIMIT 10;
+SELECT * FROM v_category_stats ORDER BY revenue DESC;
+SELECT payment_state, COUNT(*), SUM(balance) AS total_debt
+FROM v_invoice_balance GROUP BY payment_state;
+-- Активность за период (октябрь–ноябрь 2026):
+SELECT department_name, COUNT(*) AS procedures, SUM(charged_fee) AS revenue
+FROM v_procedure_activity
+WHERE performed_at >= DATE '2026-10-01' AND performed_at < DATE '2026-12-01'
+GROUP BY department_name ORDER BY revenue DESC;
+SELECT * FROM v_doctor_directory ORDER BY department_name, full_name;
+-- =====================================================================
+-- 07_functions.sql — 3 пользовательские функции (PL/pgSQL)
+--   F1 fn_patient_balance       — расчёт по нескольким таблицам
+--   F2 fn_department_stats      — статистика за заданный период
+--   F3 fn_is_doctor_available   — проверка бизнес-правила
+-- Для каждой: параметры, обработка неверного ввода, возвращаемое значение,
+-- и по 3 вызова с разными параметрами.
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- F1. Задолженность пациента = выставлено по счетам − успешные платежи
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_patient_balance(p_patient_id integer)
+RETURNS numeric
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    v_billed numeric;
+    v_paid   numeric;
+BEGIN
+    IF p_patient_id IS NULL THEN
+        RAISE EXCEPTION 'patient_id не может быть NULL';
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM patients WHERE patient_id = p_patient_id) THEN
+        RAISE EXCEPTION 'Пациент с id % не найден', p_patient_id;
+    END IF;
+
+    SELECT COALESCE(SUM(total_amount), 0) INTO v_billed
+    FROM invoices WHERE patient_id = p_patient_id;
+
+    SELECT COALESCE(SUM(pay.amount), 0) INTO v_paid
+    FROM payments pay
+    JOIN invoices i ON i.invoice_id = pay.invoice_id
+    WHERE i.patient_id = p_patient_id AND pay.payment_status = 'success';
+
+    RETURN v_billed - v_paid;
+END;
+$$;
+
+-- 3 вызова
+SELECT fn_patient_balance(1)   AS balance_patient_1;
+SELECT patient_id, full_name, fn_patient_balance(patient_id) AS balance
+FROM patients WHERE patient_id IN (2, 3, 4);
+SELECT fn_patient_balance(300) AS balance_no_visits;     -- пациент без визитов → 0
+-- Неверный ввод (ожидается ошибка «Пациент с id 99999 не найден»):
+-- SELECT fn_patient_balance(99999);
+
+-- ---------------------------------------------------------------------
+-- F2. Статистика отделений за период [p_from; p_to]
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_department_stats(p_from date, p_to date)
+RETURNS TABLE (department    varchar,
+               appointments  bigint,
+               completed     bigint,
+               cancel_rate   numeric,
+               revenue       numeric)
+LANGUAGE plpgsql
+STABLE
+AS $$
+BEGIN
+    IF p_from IS NULL OR p_to IS NULL THEN
+        RAISE EXCEPTION 'Даты периода не могут быть NULL';
+    END IF;
+    IF p_from > p_to THEN
+        RAISE EXCEPTION 'Начало периода (%) позже конца (%)', p_from, p_to;
+    END IF;
+
+    RETURN QUERY
+    SELECT dep.department_name,
+           COUNT(a.appointment_id),
+           COUNT(a.appointment_id) FILTER (WHERE a.status = 'completed'),
+           round(100.0 * COUNT(a.appointment_id) FILTER (WHERE a.status = 'cancelled')
+                 / NULLIF(COUNT(a.appointment_id), 0), 1),
+           COALESCE(SUM(a.consultation_fee) FILTER (WHERE a.status = 'completed'), 0)
+    FROM departments dep
+    LEFT JOIN doctors d      ON d.department_id = dep.department_id
+    LEFT JOIN appointments a ON a.doctor_id = d.doctor_id
+                            AND a.scheduled_at >= p_from
+                            AND a.scheduled_at <  p_to + 1     -- включительно по p_to
+    GROUP BY dep.department_name
+    ORDER BY 5 DESC;
+END;
+$$;
+
+-- 3 вызова
+SELECT * FROM fn_department_stats('2025-01-01', '2025-12-31');
+SELECT * FROM fn_department_stats('2026-01-01', '2026-02-28');   -- сезон гриппа
+SELECT * FROM fn_department_stats('2026-11-01', '2026-11-30');
+-- Неверный ввод (ожидается ошибка):
+-- SELECT * FROM fn_department_stats('2026-12-31', '2026-01-01');
+
+-- ---------------------------------------------------------------------
+-- F3. Бизнес-правило: врач активен и свободен (нет другого приёма ±30 мин)
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION fn_is_doctor_available(p_doctor_id integer,
+                                                  p_time timestamp,
+                                                  p_ignore_appointment integer DEFAULT NULL)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+AS $$
+DECLARE
+    v_active boolean;
+BEGIN
+    IF p_doctor_id IS NULL OR p_time IS NULL THEN
+        RAISE EXCEPTION 'doctor_id и время приёма обязательны';
+    END IF;
+
+    SELECT active INTO v_active FROM doctors WHERE doctor_id = p_doctor_id;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Врач с id % не найден', p_doctor_id;
+    END IF;
+    IF NOT v_active THEN
+        RETURN false;                                 -- неактивный врач не принимает
+    END IF;
+
+    RETURN NOT EXISTS (
+        SELECT 1 FROM appointments a
+        WHERE a.doctor_id = p_doctor_id
+          AND a.status IN ('scheduled', 'completed')
+          AND a.scheduled_at > p_time - interval '30 minutes'
+          AND a.scheduled_at < p_time + interval '30 minutes'
+          AND a.appointment_id IS DISTINCT FROM p_ignore_appointment
+    );
+END;
+$$;
+
+-- 3 вызова
+SELECT fn_is_doctor_available(2, TIMESTAMP '2027-01-15 10:00') AS free_slot;          -- true
+SELECT fn_is_doctor_available(17, TIMESTAMP '2027-01-15 10:00') AS inactive_doctor;   -- false
+SELECT a.doctor_id, a.scheduled_at,
+       fn_is_doctor_available(a.doctor_id, a.scheduled_at) AS busy_slot             -- false: время занято
+FROM appointments a
+WHERE a.status = 'scheduled'
+ORDER BY a.appointment_id
+LIMIT 1;
+-- Неверный ввод (ожидается ошибка «Врач с id 999 не найден»):
+-- SELECT fn_is_doctor_available(999, now()::timestamp);
+-- =====================================================================
+-- 08_procedures.sql — 2 хранимые процедуры
+--   P1 sp_discharge_patient          — бизнес-процесс «выписка» (4 таблицы)
+--   P2 sp_refresh_billing_indicators — пересчёт сводных показателей
+-- Вызов: CALL имя(...). Процедура может сама делать COMMIT/ROLLBACK,
+-- но здесь вся работа выполняется атомарно в транзакции вызывающего.
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- P1. Выписка пациента:
+--   1) admissions       — дата выписки и статус
+--   2) bed_assignments  — закрываем открытое размещение в палате
+--   3) performed_procedures + rooms — расчёт суммы
+--   4) invoices         — создаём итоговый счёт
+-- p_invoice_id — выходной параметр (INOUT) с номером созданного счёта.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE sp_discharge_patient(
+    p_admission_id  integer,
+    p_discharged_at timestamp,
+    INOUT p_invoice_id integer DEFAULT NULL)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_adm        admissions%ROWTYPE;
+    v_proc_total numeric;
+    v_room_total numeric;
+BEGIN
+    -- Проверка параметров
+    IF p_admission_id IS NULL OR p_discharged_at IS NULL THEN
+        RAISE EXCEPTION 'Параметры p_admission_id и p_discharged_at обязательны';
+    END IF;
+
+    -- FOR UPDATE блокирует строку: две параллельные выписки одной госпитализации невозможны
+    SELECT * INTO v_adm FROM admissions WHERE admission_id = p_admission_id FOR UPDATE;
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Госпитализация % не найдена', p_admission_id;
+    END IF;
+    IF v_adm.status = 'discharged' THEN
+        RAISE EXCEPTION 'Пациент по госпитализации % уже выписан (%)', p_admission_id, v_adm.discharged_at;
+    END IF;
+    IF p_discharged_at < v_adm.admitted_at THEN
+        RAISE EXCEPTION 'Дата выписки % раньше даты поступления %', p_discharged_at, v_adm.admitted_at;
+    END IF;
+
+    -- 1) выписка
+    UPDATE admissions
+    SET discharged_at = p_discharged_at, status = 'discharged'
+    WHERE admission_id = p_admission_id;
+
+    -- 2) закрываем палату
+    UPDATE bed_assignments
+    SET end_at = p_discharged_at
+    WHERE admission_id = p_admission_id AND end_at IS NULL;
+
+    -- 3) расчёт суммы
+    SELECT COALESCE(SUM(charged_fee), 0) INTO v_proc_total
+    FROM performed_procedures WHERE admission_id = p_admission_id;
+
+    SELECT COALESCE(SUM(GREATEST(1, ceil(EXTRACT(EPOCH FROM (ba.end_at - ba.start_at)) / 86400)) * r.daily_rate), 0)
+    INTO v_room_total
+    FROM bed_assignments ba JOIN rooms r USING (room_id)
+    WHERE ba.admission_id = p_admission_id;
+
+    -- 4) счёт
+    INSERT INTO invoices (patient_id, admission_id, issued_at, total_amount, status)
+    VALUES (v_adm.patient_id, p_admission_id, p_discharged_at, v_proc_total + v_room_total, 'unpaid')
+    RETURNING invoice_id INTO p_invoice_id;
+
+    RAISE NOTICE 'Пациент выписан. Процедуры: %, палата: %, счёт №% на сумму %',
+                 v_proc_total, v_room_total, p_invoice_id, v_proc_total + v_room_total;
+EXCEPTION
+    WHEN foreign_key_violation OR check_violation THEN
+        -- Ошибка целостности: все изменения процедуры откатываются автоматически
+        RAISE EXCEPTION 'Выписка отменена из-за нарушения целостности: %', SQLERRM;
+END;
+$$;
+
+-- Демонстрация: выписываем первую «открытую» госпитализацию
+SELECT admission_id, patient_id, admitted_at, status
+FROM admissions WHERE status = 'admitted' ORDER BY admission_id LIMIT 3;
+
+-- В аргументах CALL нельзя писать подзапрос, поэтому id находим в DO-блоке.
+-- (Можно и проще: посмотреть id в запросе выше и написать CALL sp_discharge_patient(<id>, '2026-12-01 12:00', NULL);)
+DO $$
+DECLARE
+    v_admission integer;
+    v_invoice   integer;
+BEGIN
+    SELECT MIN(admission_id) INTO v_admission FROM admissions WHERE status = 'admitted';
+    CALL sp_discharge_patient(v_admission, TIMESTAMP '2026-12-01 12:00', v_invoice);
+    RAISE NOTICE 'Выписана госпитализация %, создан счёт % (выходной параметр)', v_admission, v_invoice;
+END;
+$$;
+
+-- Проверка результата
+SELECT * FROM v_invoice_balance ORDER BY invoice_id DESC LIMIT 1;
+
+-- Ошибочные вызовы (выполните по одному и сделайте скриншоты ошибок):
+-- CALL sp_discharge_patient(99999, TIMESTAMP '2026-12-01 12:00', NULL);  -- не найдена
+-- CALL sp_discharge_patient(1, TIMESTAMP '2026-12-01 12:00', NULL);      -- уже выписан
+
+-- ---------------------------------------------------------------------
+-- P2. Обновление сводных показателей:
+--   * статус каждого счёта по фактическим успешным платежам
+--   * бонусные баллы пациентов: p_points_per_1000 баллов за каждые 1 000 сом оплат
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE PROCEDURE sp_refresh_billing_indicators(p_points_per_1000 integer DEFAULT 1)
+LANGUAGE plpgsql
+AS $$
+DECLARE
+    v_inv_changed integer;
+    v_pat_changed integer;
+BEGIN
+    IF p_points_per_1000 IS NULL OR p_points_per_1000 < 0 OR p_points_per_1000 > 100 THEN
+        RAISE EXCEPTION 'p_points_per_1000 должен быть от 0 до 100, получено %', p_points_per_1000;
+    END IF;
+
+    WITH paid AS (
+        SELECT i.invoice_id, i.total_amount,
+               COALESCE(SUM(p.amount) FILTER (WHERE p.payment_status = 'success'), 0) AS paid
+        FROM invoices i
+        LEFT JOIN payments p ON p.invoice_id = i.invoice_id
+        WHERE i.status <> 'cancelled'
+        GROUP BY i.invoice_id, i.total_amount
+    )
+    UPDATE invoices i
+    SET status = CASE WHEN paid.paid >= paid.total_amount THEN 'paid'
+                      WHEN paid.paid > 0 THEN 'partial'
+                      ELSE 'unpaid' END
+    FROM paid
+    WHERE paid.invoice_id = i.invoice_id
+      AND i.status IS DISTINCT FROM CASE WHEN paid.paid >= paid.total_amount THEN 'paid'
+                                         WHEN paid.paid > 0 THEN 'partial'
+                                         ELSE 'unpaid' END;
+    GET DIAGNOSTICS v_inv_changed = ROW_COUNT;
+
+    WITH pts AS (
+        SELECT pt.patient_id,
+               (floor(COALESCE(SUM(p.amount) FILTER (WHERE p.payment_status = 'success'), 0) / 1000)
+                * p_points_per_1000)::int AS points
+        FROM patients pt
+        LEFT JOIN invoices i ON i.patient_id = pt.patient_id
+        LEFT JOIN payments p ON p.invoice_id = i.invoice_id
+        GROUP BY pt.patient_id
+    )
+    UPDATE patients pt
+    SET bonus_points = pts.points
+    FROM pts
+    WHERE pts.patient_id = pt.patient_id
+      AND pt.bonus_points <> pts.points;
+    GET DIAGNOSTICS v_pat_changed = ROW_COUNT;
+
+    RAISE NOTICE 'Обновлено счетов: %, пациентов (бонусы): %', v_inv_changed, v_pat_changed;
+END;
+$$;
+
+CALL sp_refresh_billing_indicators(1);
+
+SELECT patient_id, full_name, bonus_points
+FROM patients ORDER BY bonus_points DESC LIMIT 10;
+
+-- Ошибочный вызов (ожидается ошибка):
+-- CALL sp_refresh_billing_indicators(-5);
+-- =====================================================================
+-- 09_triggers.sql — 5 триггеров
+--   T1 AFTER  INSERT/UPDATE/DELETE  appointments, invoices, payments → audit_log
+--   T2 BEFORE INSERT                appointments: проверка бизнес-правил
+--   T3 AFTER  INSERT/UPDATE         payments: авто-обновление статуса счёта
+--   T4 BEFORE UPDATE                procedures: история цен + запрет скачка > 50 %
+--   T5 BEFORE DELETE                invoices: запрет удаления оплаченных счетов
+-- =====================================================================
+
+-- ---------------------------------------------------------------------
+-- T1. Универсальный аудит: id операции, таблица, тип, старые/новые значения,
+--     пользователь, время (всё это — столбцы audit_log)
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_fn_audit()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = public   -- выполняется с правами владельца (см. 12_security.sql)
+AS $$
+BEGIN
+    INSERT INTO audit_log (table_name, operation, old_values, new_values, changed_by, changed_at)
+    VALUES (TG_TABLE_NAME,
+            TG_OP,
+            CASE WHEN TG_OP IN ('UPDATE', 'DELETE') THEN to_jsonb(OLD) END,
+            CASE WHEN TG_OP IN ('UPDATE', 'INSERT') THEN to_jsonb(NEW) END,
+            -- реальный пользователь: роль из SET ROLE, иначе пользователь подключения
+            -- (current_user не подходит: в SECURITY DEFINER он равен владельцу функции)
+            COALESCE(NULLIF(current_setting('role'), 'none'), session_user),
+            now());
+    RETURN NULL;      -- для AFTER-триггера возвращаемое значение игнорируется
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_audit_appointments ON appointments;
+CREATE TRIGGER trg_audit_appointments
+AFTER INSERT OR UPDATE OR DELETE ON appointments
+FOR EACH ROW EXECUTE FUNCTION trg_fn_audit();
+
+DROP TRIGGER IF EXISTS trg_audit_invoices ON invoices;
+CREATE TRIGGER trg_audit_invoices
+AFTER INSERT OR UPDATE OR DELETE ON invoices
+FOR EACH ROW EXECUTE FUNCTION trg_fn_audit();
+
+DROP TRIGGER IF EXISTS trg_audit_payments ON payments;
+CREATE TRIGGER trg_audit_payments
+AFTER INSERT OR UPDATE OR DELETE ON payments
+FOR EACH ROW EXECUTE FUNCTION trg_fn_audit();
+
+-- ---------------------------------------------------------------------
+-- T2. BEFORE INSERT: нельзя записать к неактивному/занятому врачу,
+--     нельзя записать на прошедшую дату со статусом 'scheduled'
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_fn_validate_appointment()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF NEW.status = 'scheduled' AND NEW.scheduled_at < now() THEN
+        RAISE EXCEPTION 'Нельзя записать на прошедшее время: %', NEW.scheduled_at;
+    END IF;
+    IF NOT fn_is_doctor_available(NEW.doctor_id, NEW.scheduled_at) THEN
+        RAISE EXCEPTION 'Врач % неактивен или занят в %', NEW.doctor_id, NEW.scheduled_at;
+    END IF;
+    RETURN NEW;       -- BEFORE-триггер должен вернуть строку, иначе вставка отменится
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_validate_appointment ON appointments;
+CREATE TRIGGER trg_validate_appointment
+BEFORE INSERT ON appointments
+FOR EACH ROW EXECUTE FUNCTION trg_fn_validate_appointment();
+
+-- ---------------------------------------------------------------------
+-- T3. AFTER INSERT/UPDATE на payments → пересчитать статус счёта
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_fn_update_invoice_status()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = public   -- выполняется с правами владельца (см. 12_security.sql)
+AS $$
+DECLARE
+    v_paid numeric;
+BEGIN
+    SELECT COALESCE(SUM(amount), 0) INTO v_paid
+    FROM payments
+    WHERE invoice_id = NEW.invoice_id AND payment_status = 'success';
+
+    UPDATE invoices
+    SET status = CASE WHEN v_paid >= total_amount THEN 'paid'
+                      WHEN v_paid > 0 THEN 'partial'
+                      ELSE 'unpaid' END
+    WHERE invoice_id = NEW.invoice_id AND status <> 'cancelled';
+    RETURN NULL;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_payment_updates_invoice ON payments;
+CREATE TRIGGER trg_payment_updates_invoice
+AFTER INSERT OR UPDATE ON payments
+FOR EACH ROW EXECUTE FUNCTION trg_fn_update_invoice_status();
+
+-- ---------------------------------------------------------------------
+-- T4. BEFORE UPDATE OF standard_fee: история цен + запрет изменения > 50 %
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_fn_procedure_price()
+RETURNS trigger
+LANGUAGE plpgsql
+SECURITY DEFINER SET search_path = public   -- выполняется с правами владельца (см. 12_security.sql)
+AS $$
+BEGIN
+    IF NEW.standard_fee IS DISTINCT FROM OLD.standard_fee THEN
+        IF abs(NEW.standard_fee - OLD.standard_fee) > OLD.standard_fee * 0.5 THEN
+            RAISE EXCEPTION 'Цена % не может измениться больше чем на 50%% (было %, стало %)',
+                            OLD.procedure_code, OLD.standard_fee, NEW.standard_fee;
+        END IF;
+        INSERT INTO procedure_price_history (procedure_id, old_fee, new_fee)
+        VALUES (OLD.procedure_id, OLD.standard_fee, NEW.standard_fee);
+    END IF;
+    RETURN NEW;
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_procedure_price ON procedures;
+CREATE TRIGGER trg_procedure_price
+BEFORE UPDATE OF standard_fee ON procedures
+FOR EACH ROW EXECUTE FUNCTION trg_fn_procedure_price();
+
+-- ---------------------------------------------------------------------
+-- T5. BEFORE DELETE: нельзя удалить счёт, по которому есть успешные платежи
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION trg_fn_protect_invoice()
+RETURNS trigger
+LANGUAGE plpgsql
+AS $$
+BEGIN
+    IF EXISTS (SELECT 1 FROM payments
+               WHERE invoice_id = OLD.invoice_id AND payment_status = 'success') THEN
+        RAISE EXCEPTION 'Счёт % нельзя удалить: по нему есть оплата. Используйте статус cancelled.',
+                        OLD.invoice_id;
+    END IF;
+    RETURN OLD;       -- для BEFORE DELETE нужно вернуть OLD, иначе удаление не произойдёт
+END;
+$$;
+
+DROP TRIGGER IF EXISTS trg_protect_invoice ON invoices;
+CREATE TRIGGER trg_protect_invoice
+BEFORE DELETE ON invoices
+FOR EACH ROW EXECUTE FUNCTION trg_fn_protect_invoice();
+
+-- =====================================================================
+-- ДЕМОНСТРАЦИЯ (выполняйте по одному блоку, делайте скриншоты)
+-- =====================================================================
+
+-- Д1 (T2 + T1): корректная запись на приём → успех, в audit_log появилась строка INSERT
+INSERT INTO appointments (patient_id, doctor_id, scheduled_at, consultation_fee)
+VALUES (271, 9, TIMESTAMP '2027-02-01 09:00', 1500)
+RETURNING appointment_id;
+
+SELECT audit_id, table_name, operation, new_values ->> 'appointment_id' AS appt, changed_by, changed_at
+FROM audit_log ORDER BY audit_id DESC LIMIT 3;
+
+-- Д2 (T2): запись к неактивному врачу 17 → ОШИБКА
+-- INSERT INTO appointments (patient_id, doctor_id, scheduled_at, consultation_fee)
+ --VALUES (272, 17, TIMESTAMP '2027-02-01 09:00', 1500);
+
+-- Д3 (T2): двойная запись к врачу 9 на то же время → ОШИБКА
+-- INSERT INTO appointments (patient_id, doctor_id, scheduled_at, consultation_fee)
+-- VALUES (273, 9, TIMESTAMP '2027-02-01 09:15', 1500);
+
+-- Д4 (T3): оплачиваем неоплаченный счёт → статус счёта меняется автоматически
+SELECT invoice_id, total_amount, status FROM invoices
+WHERE status = 'unpaid' ORDER BY invoice_id LIMIT 1;
+
+INSERT INTO payments (invoice_id, amount, method)
+SELECT invoice_id, total_amount, 'card'
+FROM invoices WHERE status = 'unpaid' ORDER BY invoice_id LIMIT 1
+RETURNING invoice_id, amount;
+
+SELECT invoice_id, total_amount, status FROM invoices
+WHERE invoice_id = (SELECT invoice_id FROM payments ORDER BY payment_id DESC LIMIT 1);
+
+-- Д5 (T4): изменение цены на 10 % → успех, запись в истории
+UPDATE procedures SET standard_fee = standard_fee * 1.10 WHERE procedure_code = 'P001';
+SELECT * FROM procedure_price_history ORDER BY history_id DESC;
+
+-- Д6 (T4): изменение цены в 3 раза → ОШИБКА
+-- UPDATE procedures SET standard_fee = standard_fee * 3 WHERE procedure_code = 'P002';
+
+-- Д7 (T5): удаление оплаченного счёта → ОШИБКА
+-- DELETE FROM invoices WHERE invoice_id = (SELECT MIN(invoice_id) FROM invoices WHERE status = 'paid');
+
+-- Д8: журнал аудита по типам операций
+SELECT table_name, operation, COUNT(*) FROM audit_log GROUP BY 1, 2 ORDER BY 1, 2;
+-- =====================================================================
+-- 10_transactions.sql — 4 сценария транзакций + сравнение уровней изоляции
+--
+-- DBeaver: оставьте Auto-Commit ВКЛЮЧЁННЫМ — границы транзакции задают
+-- наши BEGIN / COMMIT / ROLLBACK. Выполняйте команды ПО ОДНОЙ (Ctrl/⌘+Enter),
+-- особенно там, где ожидается ошибка: при запуске всего скрипта (Alt+X)
+-- DBeaver остановится на первой ошибке.
+-- =====================================================================
+
+-- Исходное состояние для сценариев
+SELECT med_name, stock_qty FROM medications
+WHERE med_name IN ('Цефтриаксон 1 г', 'Инсулин гларгин', 'Гепарин 5000 ЕД');
+
+-- =====================================================================
+-- СЦЕНАРИЙ 1. Несколько связанных операций + COMMIT
+-- Запись на приём + счёт на предоплату + оплата — всё или ничего.
+-- ACID: Атомарность — 3 вставки фиксируются вместе; Согласованность — FK и CHECK
+-- выполняются; Изоляция — до COMMIT другие сессии не видят новых строк;
+-- Долговечность — после COMMIT данные переживут перезапуск контейнера.
+-- =====================================================================
+BEGIN;
+
+INSERT INTO appointments (patient_id, doctor_id, scheduled_at, consultation_fee)
+VALUES (280, 15, TIMESTAMP '2027-03-01 11:00', 1500);
+
+INSERT INTO invoices (patient_id, appointment_id, total_amount)
+SELECT patient_id, appointment_id, consultation_fee
+FROM appointments
+WHERE patient_id = 280 AND scheduled_at = TIMESTAMP '2027-03-01 11:00';
+
+INSERT INTO payments (invoice_id, amount, method)
+SELECT i.invoice_id, i.total_amount, 'card'
+FROM invoices i
+JOIN appointments a ON a.appointment_id = i.appointment_id
+WHERE a.patient_id = 280 AND a.scheduled_at = TIMESTAMP '2027-03-01 11:00';
+
+-- Внутри транзакции изменения уже видны «своей» сессии:
+SELECT a.appointment_id, i.invoice_id, i.status, p.amount
+FROM appointments a
+JOIN invoices i ON i.appointment_id = a.appointment_id
+JOIN payments p ON p.invoice_id = i.invoice_id
+WHERE a.patient_id = 280 AND a.scheduled_at = TIMESTAMP '2027-03-01 11:00';
+
+COMMIT;
+
+-- После COMMIT: запись, счёт (status = paid — сработал триггер T3) и платёж сохранены
+SELECT a.appointment_id, i.invoice_id, i.status, p.amount
+FROM appointments a
+JOIN invoices i ON i.appointment_id = a.appointment_id
+JOIN payments p ON p.invoice_id = i.invoice_id
+WHERE a.patient_id = 280 AND a.scheduled_at = TIMESTAMP '2027-03-01 11:00';
+
+-- =====================================================================
+-- СЦЕНАРИЙ 2. Ошибка внутри транзакции → ROLLBACK
+-- Выдача лекарства: списание со склада + назначение. Назначение с quantity = 0
+-- нарушает CHECK → вся транзакция откатывается, склад не меняется.
+-- ACID: Атомарность — списание не сохранилось без назначения; Согласованность —
+-- CHECK не дал записать неверные данные.
+-- =====================================================================
+BEGIN;
+
+UPDATE medications SET stock_qty = stock_qty - 5 WHERE med_name = 'Цефтриаксон 1 г';
+
+SELECT stock_qty FROM medications WHERE med_name = 'Цефтриаксон 1 г';   -- уменьшилось на 5
+
+INSERT INTO prescriptions (appointment_id, medication_id, dosage, days, quantity)
+SELECT MIN(appointment_id), (SELECT medication_id FROM medications WHERE med_name = 'Цефтриаксон 1 г'),
+       '1 инъекция в день', 5, 0                                         -- ОШИБКА: quantity > 0
+FROM appointments WHERE status = 'completed';
+
+-- Любая команда теперь даёт ошибку:
+-- ERROR: current transaction is aborted, commands ignored until end of transaction block
+SELECT stock_qty FROM medications WHERE med_name = 'Цефтриаксон 1 г';
+
+ROLLBACK;
+
+SELECT stock_qty FROM medications WHERE med_name = 'Цефтриаксон 1 г';   -- как в начале (300)
+
+-- =====================================================================
+-- СЦЕНАРИЙ 3. SAVEPOINT и ROLLBACK TO SAVEPOINT
+-- Списываем инсулин (успешно) → точка сохранения → ошибочное списание
+-- гепарина (уходит в минус, CHECK stock_qty >= 0) → откат до точки →
+-- правильное списание → COMMIT. Инсулин сохранён, ошибка отменена.
+-- =====================================================================
+BEGIN;
+
+UPDATE medications SET stock_qty = stock_qty - 2 WHERE med_name = 'Инсулин гларгин';
+
+SAVEPOINT after_insulin;
+
+UPDATE medications SET stock_qty = stock_qty - 100000 WHERE med_name = 'Гепарин 5000 ЕД';  -- ОШИБКА CHECK
+
+ROLLBACK TO SAVEPOINT after_insulin;
+
+UPDATE medications SET stock_qty = stock_qty - 1 WHERE med_name = 'Гепарин 5000 ЕД';
+
+COMMIT;
+
+-- Инсулин: 120 → 118, Гепарин: 200 → 199
+SELECT med_name, stock_qty FROM medications
+WHERE med_name IN ('Инсулин гларгин', 'Гепарин 5000 ЕД');
+
+-- =====================================================================
+-- СЦЕНАРИЙ 4. Два подключения изменяют одни и те же данные
+-- В DBeaver откройте ДВА SQL-редактора (SQL Editor → New SQL script, дважды).
+-- По умолчанию каждый редактор работает в отдельном подключении
+-- (Preferences → Editors → SQL Editor → «Open separate connection for each editor»).
+-- Назовите их «Сессия A» и «Сессия B» и выполняйте шаги строго по порядку.
+-- =====================================================================
+
+-- ---------- 4.1 Блокировка строки (READ COMMITTED, по умолчанию) ----------
+-- [A] BEGIN;
+-- [A] UPDATE medications SET stock_qty = stock_qty - 10 WHERE med_name = 'Амоксициллин 500 мг';
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Амоксициллин 500 мг';
+--        → 800 : B не видит незафиксированное изменение A (нет «грязного чтения»)
+-- [B] UPDATE medications SET stock_qty = stock_qty - 5 WHERE med_name = 'Амоксициллин 500 мг';
+--        → B ЗАВИСАЕТ: строка заблокирована сессией A
+-- [A] COMMIT;
+--        → B сразу продолжает и вычитает 5 из уже нового значения
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Амоксициллин 500 мг';   → 785
+--        Потерянного обновления нет: 800 − 10 − 5 = 785.
+
+-- ---------- 4.2 READ COMMITTED: неповторяющееся чтение ----------
+-- [B] BEGIN ISOLATION LEVEL READ COMMITTED;
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Азитромицин 250 мг';    → 400
+-- [A] UPDATE medications SET stock_qty = stock_qty - 20 WHERE med_name = 'Азитромицин 250 мг';  (autocommit)
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Азитромицин 250 мг';    → 380 (значение изменилось!)
+-- [B] COMMIT;
+
+-- ---------- 4.3 REPEATABLE READ: снимок + ошибка сериализации ----------
+-- [B] BEGIN ISOLATION LEVEL REPEATABLE READ;
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Азитромицин 250 мг';    → 380
+-- [A] UPDATE medications SET stock_qty = stock_qty - 20 WHERE med_name = 'Азитромицин 250 мг';  (autocommit)
+-- [B] SELECT stock_qty FROM medications WHERE med_name = 'Азитромицин 250 мг';    → всё ещё 380 (снимок)
+-- [B] UPDATE medications SET stock_qty = stock_qty - 1 WHERE med_name = 'Азитромицин 250 мг';
+--        → ERROR 40001: could not serialize access due to concurrent update
+-- [B] ROLLBACK;
+
+-- ---------- 4.4 SERIALIZABLE: защита от «перекоса записи» (write skew) ----------
+-- Правило: в кардиологии (department_id = 4) должно оставаться ≥ 3 активных врачей.
+-- Сейчас активных 4. Каждая сессия проверяет правило и отправляет в отпуск «своего» врача.
+-- [A] BEGIN ISOLATION LEVEL SERIALIZABLE;
+-- [B] BEGIN ISOLATION LEVEL SERIALIZABLE;
+-- [A] SELECT COUNT(*) FROM doctors WHERE department_id = 4 AND active;   → 4 (можно: останется 3)
+-- [B] SELECT COUNT(*) FROM doctors WHERE department_id = 4 AND active;   → 4 (можно: останется 3)
+-- [A] UPDATE doctors SET active = false WHERE doctor_id = 10;
+-- [B] UPDATE doctors SET active = false WHERE doctor_id = 16;
+-- [A] COMMIT;   → успех
+-- [B] COMMIT;   → ERROR 40001: could not serialize access due to read/write dependencies
+-- Итог: активных 3 — правило соблюдено. Повторите 4.4 с REPEATABLE READ —
+-- оба COMMIT пройдут, активных станет 2 (правило нарушено).
+-- После опыта верните врачей:
+-- UPDATE doctors SET active = true WHERE doctor_id IN (10, 16);
+
+-- ---------------------------------------------------------------------
+-- Таблица для отчёта (заполните своими фактическими результатами):
+-- | Уровень          | Грязное чтение | Неповт. чтение | Фантомы | Write skew | Наблюдение             |
+-- | READ COMMITTED   | нет            | ДА  (4.2)      | да      | да         | 400 → 380 в одной тр.  |
+-- | REPEATABLE READ  | нет            | нет (4.3)      | нет*    | да         | снимок; 40001 при UPDATE|
+-- | SERIALIZABLE     | нет            | нет            | нет     | нет (4.4)  | 40001 при COMMIT B      |
+-- * в PostgreSQL REPEATABLE READ не допускает и фантомов (это снимок данных).
+-- ---------------------------------------------------------------------
+--4.1
+BEGIN;
+
+UPDATE medications SET stock_qty = stock_qty - 10 WHERE med_name = 'Амоксициллин 500 мг';
+
+COMMIT;
+
+--4.2
+--4.1
+SELECT stock_qty FROM medications WHERE med_name = 'Амоксициллин 500 мг';
+
+UPDATE medications SET stock_qty = stock_qty - 5 WHERE med_name = 'Амоксициллин 500 мг';
+
+--4.2
